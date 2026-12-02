@@ -25,8 +25,8 @@ fi
 
 if [[ "${1:-}" == "--service" ]]; then
     unit=$(systemd-escape --path --template=veille-lbc@.service "$PWD")
-    # Vérifier la première lecture avant d'activer le démarrage automatique.
-    xvfb-run -a .venv/bin/python -B veille.py --une-fois
+    # Le service effectuera lui-même le premier passage sur les recherches.
+    .venv/bin/python -B veille.py --verifier-config
     "${admin[@]}" tee "/etc/systemd/system/$unit" >/dev/null <<UNIT
 [Unit]
 Description=Veille cartes graphiques Leboncoin

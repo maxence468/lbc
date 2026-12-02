@@ -103,6 +103,8 @@ def model_names(value):
 
     # Les numéros nus ne sont retenus que dans les familles de GPU connues.
     remaining = MODEL.sub(" ", value.lower())
+    # Les numéros de gamme des PC se confondent parfois avec ceux des GPU.
+    remaining = re.sub(r"\b(?:opti[\s-]*plex|precision|latitude|inspiron|vostro)\s*[-:]?\s*(?:(?:sff|micro|mt|tower)\s+)?\d{4}\b", " ", remaining)
     aliases = re.compile(r"(?<![\w-])((?:[2345]0[56789]0|16[56]0|10[5678]0|[5679][56789]00))\s*(ti(?:\s*super)?|super|xtx?|gre)?\b", re.I)
     for m in aliases.finditer(remaining):
         prefix = remaining[max(0, m.start()-20):m.start()]
@@ -992,6 +994,7 @@ def run(config, once, diagnostic=False):
 
 def main():
     parser = argparse.ArgumentParser(description="Veille locale des nouvelles annonces de cartes graphiques.")
+    parser.add_argument("--verifier-config", action="store_true", help="Vérifier la configuration localement.")
     parser.add_argument("--config", type=Path, default=ROOT / "config.json")
     parser.add_argument("--une-fois", action="store_true", help="Effectue une seule vérification.")
     parser.add_argument("--expliquer", action="store_true", help="Afficher les annonces écartées au dernier passage terminé.")
@@ -1001,6 +1004,10 @@ def main():
     parser.add_argument("--importer-ventes", type=Path, help="Importer des ventes conclues de cartes seules depuis un fichier JSON autorisé.")
     args = parser.parse_args()
     try:
+        if args.verifier_config:
+            load_config(args.config)
+            print("Configuration valide.")
+            return 0
         if args.importer_ventes:
             import_sales(args.config.with_name(".veille.sqlite3"), args.importer_ventes)
             return 0
