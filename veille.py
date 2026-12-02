@@ -1,3 +1,4 @@
+from email.utils import parsedate_to_datetime
 from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import argparse
@@ -306,6 +307,51 @@ def inspect_photos(page, state, ads):
     return ads
 
 
+class ServerPause(ConnectionError):
+    def __init__(self, status, seconds):
+        self.seconds = seconds
+        super().__init__(f"HTTP {status}, attente de {seconds} s avant la prochaine lecture")
+
+
+def retry_after(value):
+    if not value:
+        return None
+    if re.fullmatch(r"[0-9]{1,10}", value.strip()):
+        return int(value)
+    try:
+        return max(0, math.ceil(parsedate_to_datetime(value).timestamp() - time.time()))
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+class SearchReader:
+    """Partage la cadence des pages entre le service, le diagnostic et les redémarrages."""
+    def __init__(self, state, spacing):
+        self.state = state
+        self.spacing = spacing
+        with closing(sqlite3.connect(state, timeout=30)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS search_clock (id INTEGER PRIMARY KEY, next_read REAL)")
+            db.execute("INSERT OR IGNORE INTO search_clock VALUES (1,0)")
+
+    def __call__(self, page, url):
+        while True:
+            with closing(sqlite3.connect(self.state, timeout=30)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                now = time.time()
+                wait = db.execute("SELECT next_read FROM search_clock WHERE id=1").fetchone()[0] - now
+                if wait <= 0:
+                    db.execute("UPDATE search_clock SET next_read=? WHERE id=1", (now+self.spacing,))
+                    break
+            time.sleep(min(wait, 60))
+        try:
+            return fetch(page, url)
+        except ServerPause as error:
+            with closing(sqlite3.connect(self.state, timeout=30)) as db, db:
+                db.execute("UPDATE search_clock SET next_read=max(next_read,?) WHERE id=1",
+                           (time.time()+error.seconds,))
+            raise
+
+
 def fetch(page, url):
     from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout
 
@@ -322,6 +368,16 @@ def fetch(page, url):
         raise
     if response is None:
         raise PageError("Le navigateur n’a reçu aucune réponse.")
+    if response.status == 403:
+        params = dict(parse_qsl(urlsplit(url).query))
+        search = params.get("text") or "catégorie ordinateurs"
+        raise PageError(f"Accès refusé (HTTP 403) pour « {search} », page {params.get('page','1')}, "
+                        f"le {time.strftime('%d/%m/%Y à %H:%M:%S %Z')}. "
+                        "Communique ces informations à ton contact Leboncoin.")
+    if response.status in (429, 503):
+        delay = retry_after(response.headers.get("retry-after"))
+        if delay is not None or response.status == 429:
+            raise ServerPause(response.status, max(1, delay if delay is not None else 900))
     if response.status >= 500:
         raise ConnectionError(f"Leboncoin a répondu HTTP {response.status}.")
     if response.status >= 400:
@@ -469,7 +525,10 @@ def load_config(path):
                 number(area["rayon_km"], 0, 20040))
         if None in area:
             raise ValueError("Coordonnées ou rayon de retrait invalides.")
-    return (list(dict.fromkeys(search_pages(url.geturl(), terms))), depth), interval, thresholds, ntfy_url, Decimal(str(budget)) if budget else None, area
+    spacing = data.get("delai_entre_pages_secondes", 60)
+    if type(spacing) is not int or spacing < 1:
+        raise ValueError("delai_entre_pages_secondes doit être un entier positif.")
+    return (list(dict.fromkeys(search_pages(url.geturl(), terms))), depth), interval, thresholds, ntfy_url, Decimal(str(budget)) if budget else None, area, spacing
 
 
 def notify(title, price, url, limit, ntfy_url, priority=3):
@@ -857,7 +916,7 @@ def process_page(page, state, ads, thresholds, endpoint, budget, area, report, s
             handle_results(state, recognized, thresholds, endpoint, budget, area, report, source)
 
 
-def catch_up(page, db, state, root, thresholds, endpoint, budget, area, report):
+def catch_up(page, db, state, root, thresholds, endpoint, budget, area, report, reader=fetch):
     # Une page supplémentaire par cycle, en alternant les modèles pour préserver la veille rapide.
     models = sorted((model,cap) for (kind,model),cap in thresholds.items() if kind == "PC")
     if not models:
@@ -877,7 +936,7 @@ def catch_up(page, db, state, root, thresholds, endpoint, budget, area, report):
         number,visited,signature = cursors.get(source,(1,0,""))
         candidates.append((visited,source,number,signature))
     _,source,number,previous = min(candidates)
-    ads = fetch(page, source if number == 1 else f"{source}&page={number}")
+    ads = reader(page, source if number == 1 else f"{source}&page={number}")
     process_page(page, state, ads, thresholds, endpoint, budget, area, report, source)
     signature = hashlib.sha256(",".join(sorted(ads)).encode()).hexdigest()
     next_page = number+1 if ads and signature != previous else 1
@@ -886,8 +945,8 @@ def catch_up(page, db, state, root, thresholds, endpoint, budget, area, report):
                    (source,next_page,time.time_ns(),signature if next_page > 1 else ""))
 
 
-def diagnose(page, url, endpoint):
-    ads = fetch(page, url)
+def diagnose(page, url, endpoint, reader=fetch):
+    ads = reader(page, url)
     priced = sum(ad.price > 0 for ad in ads.values())
     recognized = sum(bool(identify(ad)) for ad in ads.values())
     print(f"Lecture de la recherche : {len(ads)} annonces, {priced} prix et {recognized} GPU identifiés.", flush=True)
@@ -911,7 +970,7 @@ def productive_roots(db, roots):
     return ranked[:max(1, len(roots)//3)]
 
 
-def monitor(page, config, urls, interval, thresholds, ntfy_url, once, budget=None, area=None):
+def monitor(page, config, urls, interval, thresholds, ntfy_url, once, budget=None, area=None, reader=fetch):
     state = config.with_name(".veille.sqlite3")
     retry_delay = max(interval, 60)
     while True:
@@ -931,7 +990,7 @@ def monitor(page, config, urls, interval, thresholds, ntfy_url, once, budget=Non
                 while queue:
                     root, number, previous, first_ids, scanned = queue.popleft()
                     url = root if number == 1 else f"{root}&page={number}"
-                    ads = fetch(page, url)
+                    ads = reader(page, url)
                     process_page(page, state, ads, thresholds, ntfy_url, budget, area, report, root)
                     if number == 1:
                         first_ids = list(ads)
@@ -946,7 +1005,7 @@ def monitor(page, config, urls, interval, thresholds, ntfy_url, once, budget=Non
                     db.execute("INSERT OR REPLACE INTO health VALUES (1,?)", (int(time.time()),))
                     db.commit()
                 if roots:
-                    catch_up(page, db, state, roots[0], thresholds, ntfy_url, budget, area, report)
+                    catch_up(page, db, state, roots[0], thresholds, ntfy_url, budget, area, report, reader)
                 with db:
                     db.execute("CREATE TABLE IF NOT EXISTS report(link TEXT PRIMARY KEY,title TEXT,reason TEXT)")
                     db.execute("DELETE FROM report")
@@ -956,7 +1015,7 @@ def monitor(page, config, urls, interval, thresholds, ntfy_url, once, budget=Non
                     for root in fast:
                         if time.monotonic() >= started + interval:
                             break
-                        ads = fetch(page, root)
+                        ads = reader(page, root)
                         process_page(page, state, ads, thresholds, ntfy_url, budget, area, {}, root)
         except ConnectionError as error:
             if once:
@@ -976,16 +1035,17 @@ def run(config, once, diagnostic=False):
         from playwright.sync_api import Error as BrowserError, sync_playwright
     except ImportError as error:
         raise PageError("Playwright manque. Sur Linux, lance bash lancer-linux.sh --installer.") from error
-    url, interval, thresholds, ntfy_url, budget, area = load_config(config)
+    url, interval, thresholds, ntfy_url, budget, area, spacing = load_config(config)
+    reader = SearchReader(config.with_name(".veille.sqlite3"), spacing)
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=False)
             try:
                 page = browser.new_page()
                 if diagnostic:
-                    diagnose(page, url[0][0], ntfy_url)
+                    diagnose(page, url[0][0], ntfy_url, reader)
                 else:
-                    monitor(page, config, url, interval, thresholds, ntfy_url, once, budget, area)
+                    monitor(page, config, url, interval, thresholds, ntfy_url, once, budget, area, reader)
             finally:
                 browser.close()
     except BrowserError as error:
