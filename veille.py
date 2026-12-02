@@ -443,11 +443,6 @@ def load_config(path):
             if len(names) != 1 or type(price) not in {int, float} or not 0 < price < float("inf"):
                 raise ValueError(f"Seuil invalide pour {model}.")
             base = next(iter(names))
-            status = condition(ad, kind)
-            if status == "à vérifier" or ad.photo_model:
-                db.execute("INSERT OR IGNORE INTO uncertain_offers VALUES (?)", (ad_id,))
-            else:
-                db.execute("DELETE FROM uncertain_offers WHERE id=?", (ad_id,))
             memory = video_memory(normalize(model), base)
             thresholds[kind, f"{base} {memory}go" if memory else base] = Decimal(str(price))
     if not thresholds:
