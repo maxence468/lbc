@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+export PLAYWRIGHT_BROWSERS_PATH="$PWD/.navigateurs"
+admin=()
+if (( EUID != 0 )); then
+    admin=(sudo)
+fi
+
+if [[ "${1:-}" == "--installer" ]]; then
+    shift
+    "${admin[@]}" apt-get update
+    "${admin[@]}" apt-get install -y python3 python3-venv xvfb xauth tesseract-ocr tesseract-ocr-eng
+    python3 -m venv .venv
+    .venv/bin/python -m pip install playwright==1.65.2
+    "${admin[@]}" .venv/bin/python -m playwright install-deps chromium
+    .venv/bin/python -m playwright install chromium --no-shell
+fi
+
+if [[ ! -x .venv/bin/python ]]; then
+    printf '%s\n' 'Pour le premier lancement : bash lancer-linux.sh --installer' >&2
+    exit 1
+fi
+
+if [[ "${1:-}" == "--service" ]]; then
+    unit=$(systemd-escape --path --template=veille-lbc@.service "$PWD")
+    # Vérifier la première lecture avant d'activer le démarrage automatique.
+    xvfb-run -a .venv/bin/python -B veille.py --une-fois
+    "${admin[@]}" tee "/etc/systemd/system/$unit" >/dev/null <<UNIT
+[Unit]
+Description=Veille cartes graphiques Leboncoin
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$(id -u)
+WorkingDirectory=%f
+ExecStart=/bin/bash lancer-linux.sh
+EnvironmentFile=-%f/.veille.env
+Restart=on-abnormal
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    "${admin[@]}" systemctl daemon-reload
+    "${admin[@]}" systemctl enable "$unit"
+    "${admin[@]}" systemctl restart "$unit"
+    printf 'Veille activée. Pour lire les alertes : journalctl -u "%s" -f\n' "$unit"
+    exit 0
+fi
+
+exec xvfb-run -a .venv/bin/python -B veille.py "$@"
