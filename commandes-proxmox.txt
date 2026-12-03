@@ -1,0 +1,16 @@
+Dans le terminal de ta VM Debian, tape chaque commande puis appuie sur Entrée.
+
+1. Ouvre le dossier du bot.
+cd ~/bot/lbc
+
+2. Récupère la dernière version. Si Git affiche une erreur, arrête-toi ici.
+git pull --ff-only
+
+3. Lance le service. Attends le message « Veille activée ».
+bash lancer-linux.sh --service
+
+4. Affiche les dernières lectures et suis les nouvelles.
+sudo journalctl -u veille-lbc@home-maxence-bot-lbc.service -n 10 -f
+
+Regarde l’heure des lignes « annonce(s) lue(s) » pour vérifier qu’elles sont nouvelles.
+Appuie sur Ctrl+C pour quitter le journal. Le bot continue de tourner.
