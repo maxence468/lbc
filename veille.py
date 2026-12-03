@@ -75,13 +75,17 @@ def within_radius(ad, area):
     return 12742 * math.asin(math.sqrt(min(1, arc))) <= km
 
 
+MEMORY_UNIT = r"g(?:io|ib|o|b)?\b"
+VIDEO_LABEL = r"(?:vram|memoire (?:video|graphique|dediee))"
+
+
 def memory_claims(text, model):
     # Exiger un modèle adjacent ou une mention explicite de mémoire vidéo.
-    capacity = r"(2|3|4|6|8|10|11|12|16|20|24|32|48)\s*(?:go|gb)\b"
+    capacity = r"(2|3|4|6|8|10|11|12|16|20|24|32|48)\s*" + MEMORY_UNIT
     reference = r"\b" + r"\s*".join(model.split()[1:]) + r"\s*[-,:/(]?\s*"
     found = set(re.findall(reference + capacity + r"(?!\s*(?:de )?(?:ram|ddr[345]))", text, re.I))
-    found.update(re.findall(r"\bvram\s*[:=]?\s*" + capacity, text, re.I))
-    found.update(re.findall(capacity + r"\s*(?:gddr|vram)", text, re.I))
+    found.update(re.findall(r"\b" + VIDEO_LABEL + r"\s*[:=]?\s*" + capacity, text, re.I))
+    found.update(re.findall(capacity + r"\s*(?:de\s+)?(?:gddr|" + VIDEO_LABEL + ")", text, re.I))
     return {int(n) for n in found}
 
 
@@ -443,6 +447,7 @@ DUAL_CAPACITY = {"rtx 4060 ti", "rtx 5060 ti", "rx 9060 xt"}
 
 def offers_trade(text):
     text = text.replace("’", "'")
+    text = re.sub(r"\b(?:pas interesse[e]? par|je refuse|je n.accepte pas) (?:un |les |d.)?echanges?\b", " ", text)
     text = re.sub(r"\b(?:(?:pas|plus|aucune?)\s+(?:d'|de\s+)?|sans |refuse (?:les |tout )?)echanges?\b|"
                   r"\bechanges?\s*[:=-]?\s*(?:refuses?|impossibles?|non acceptes?|non)\b", " ", text)
     return bool(re.search(r"\b(?:echang(?:e|es|er|erais)|troc\w*|swap|trade|contre (?:une? |deux )?(?:pc|rtx|gtx|rx|carte graphique|console|ps5))\b", text))
@@ -459,10 +464,13 @@ def salad_memory(ad, model, kind):
             return 0
         if kind == "PC":
             text = normalize(" ".join(fragments))
-            explicit = re.search(r"\bvram\s*[:=]?\s*16\s*(?:go|gb)|16\s*(?:go|gb)\s*(?:de )?(?:vram|gddr)", text)
+            explicit = re.search(VIDEO_LABEL + r"\s*[:=]?\s*16\s*" + MEMORY_UNIT + r"|16\s*" + MEMORY_UNIT + r"\s*(?:de )?(?:gddr|" + VIDEO_LABEL + ")", text)
             gpu_line = re.search(r"(?:carte graphique|gpu)\s*[:=-]?\s*(?:(?:nvidia|geforce|amd|radeon)\s+)*(?:(?:rtx|rx)\s*)?"
-                                 + r"\s*".join(model.split()[1:]) + r"\s*[-:(]?\s*16\s*(?:go|gb)\b(?!\s*(?:de )?(?:ram|ddr))", text)
-            if not (explicit or gpu_line or video_memory(ad.photo_model,model)==16):
+                                 + r"\s*".join(model.split()[1:]) + r"\s*[-:(]?\s*16\s*" + MEMORY_UNIT + r"(?!\s*(?:de )?(?:ram|ddr))", text)
+            # "4060 Ti 16G / 32 Go DDR4" distingue les deux capacités.
+            system_ram = pc_specs(text)[1]
+            separate_ram = system_ram > 0 and system_ram != expected
+            if not (explicit or gpu_line or separate_ram or video_memory(ad.photo_model,model)==16):
                 return 0
     return expected
 
@@ -516,7 +524,7 @@ UNTESTED = re.compile(r"\b(non teste[es]*|pas teste[es]*|a tester|jamais teste[e
 def pc_specs(text):
     text = normalize(text)
     cpu = re.search(r"\b(?:ryzen\s*[3579]\s*[- ]?\s*\d{4}[a-z0-9]*|(?:core\s*)?i[3579]\s*[- ]\s*\d{4,5}[a-z0-9]*)", text)
-    ram = re.search(r"(?:(?:ram|memoire vive)\s*[:=]?\s*(\d+)\s*(?:go|gb)|(\d+)\s*(?:go|gb)\s*(?:de\s+)?(?:ram|ddr[345]))", text)
+    ram = re.search(r"(?:\b(?:ram|memoire vive)\s*[:=]?\s*(\d+)\s*(?:go|gb)|(\d+)\s*(?:go|gb)\s*(?:de\s+)?(?:ram|ddr[345]))", text)
     drive = re.search(r"(?:ssd|nvme)\s*[:=]?\s*(\d+)\s*(to|tb|go|gb)|(\d+)\s*(to|tb|go|gb)\s*(?:ssd|nvme)", text)
     capacity = 0
     if drive:
