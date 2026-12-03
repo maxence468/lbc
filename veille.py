@@ -111,7 +111,7 @@ def model_names(value):
     remaining = MODEL.sub(" ", value.lower())
     # Les numéros de gamme des PC se confondent parfois avec ceux des GPU.
     remaining = re.sub(r"\b(?:opti[\s-]*plex|precision|latitude|inspiron|vostro)\s*[-:]?\s*(?:(?:sff|micro|mt|tower)\s+)?\d{4}\b", " ", remaining)
-    aliases = re.compile(r"(?<![\w-])((?:[2345]0[56789]0|16[56]0|10[5678]0|[5679][56789]00))\s*(ti(?:\s*super)?|super|xtx?|gre)?\b", re.I)
+    aliases = re.compile(r"(?<![\w-])((?:90[67]0|[2345]0[56789]0|16[56]0|10[5678]0|[5679][56789]00))\s*(ti(?:\s*super)?|super|xtx?|gre)?\b", re.I)
     for m in aliases.finditer(remaining):
         prefix = remaining[max(0, m.start()-20):m.start()]
         if re.search(r"(?:ryzen\s*[3579]?|i[3579]|ddr[345]?|ram|cpu)\s*[-:]?\s*$", prefix):
@@ -119,7 +119,7 @@ def model_names(value):
         if re.match(r"\s*(?:mhz|mt/s|euros?|€|go|gb|watt)", remaining[m.end():]):
             continue
         number, suffix = m.groups()
-        family = "rx" if number.endswith("00") else "gtx" if number.startswith("1") else "rtx"
+        family = "rx" if number.endswith("00") or number in {"9060", "9070"} else "gtx" if number.startswith("1") else "rtx"
         names.add(f"{family} {number}" + (" " + suffix.lower().replace("tisuper","ti super") if suffix else ""))
     return names
 
@@ -429,14 +429,16 @@ def condition(ad, kind):
     return "sans défaut signalé"
 
 
-# GeForce de bureau retenues pour les conteneurs Salad (catalogue du 24/11/2026).
+# Cartes de bureau retenues pour les conteneurs Salad (catalogue du 24/11/2026).
 SALAD_VRAM = {
     "rtx 3090": 24, "rtx 3090 ti": 24, "rtx 4060 ti": 16,
     "rtx 4070 ti super": 16, "rtx 4080": 16, "rtx 4080 super": 16,
     "rtx 4090": 24, "rtx 5060 ti": 16, "rtx 5070 ti": 16,
     "rtx 5080": 16, "rtx 5090": 32,
+    "rx 7800 xt": 16, "rx 7900 xt": 20, "rx 7900 xtx": 24,
+    "rx 9060 xt": 16, "rx 9070 xt": 16,
 }
-DUAL_CAPACITY = {"rtx 4060 ti", "rtx 5060 ti"}
+DUAL_CAPACITY = {"rtx 4060 ti", "rtx 5060 ti", "rx 9060 xt"}
 
 
 def offers_trade(text):
@@ -458,8 +460,8 @@ def salad_memory(ad, model, kind):
         if kind == "PC":
             text = normalize(" ".join(fragments))
             explicit = re.search(r"\bvram\s*[:=]?\s*16\s*(?:go|gb)|16\s*(?:go|gb)\s*(?:de )?(?:vram|gddr)", text)
-            gpu_line = re.search(r"(?:carte graphique|gpu)\s*[:=-]?\s*(?:nvidia\s+)?(?:geforce\s+)?(?:rtx\s*)?"
-                                 + model.split()[1] + r"\s*ti\s*[-:(]?\s*16\s*(?:go|gb)\b(?!\s*(?:de )?(?:ram|ddr))", text)
+            gpu_line = re.search(r"(?:carte graphique|gpu)\s*[:=-]?\s*(?:(?:nvidia|geforce|amd|radeon)\s+)*(?:(?:rtx|rx)\s*)?"
+                                 + r"\s*".join(model.split()[1:]) + r"\s*[-:(]?\s*16\s*(?:go|gb)\b(?!\s*(?:de )?(?:ram|ddr))", text)
             if not (explicit or gpu_line or video_memory(ad.photo_model,model)==16):
                 return 0
     return expected
@@ -576,7 +578,7 @@ def load_config(path):
     spacing = data.get("delai_entre_pages_secondes", 60)
     if type(spacing) is not int or spacing < 1:
         raise ValueError("delai_entre_pages_secondes doit être un entier positif.")
-    terms = [term for term in terms if normalize(term).strip() not in {"gtx", "radeon rx"}]
+    terms = [term for term in terms if normalize(term).strip() != "gtx"]
     return (list(dict.fromkeys(search_pages(url.geturl(), terms))), depth), interval, thresholds, ntfy_url, Decimal(str(budget)) if budget else None, area, spacing
 
 
@@ -974,7 +976,7 @@ def process_page(page, state, ads, thresholds, endpoint, budget, area, report, s
 
 def catch_up(page, db, state, root, thresholds, endpoint, budget, area, report, reader=fetch):
     # Une page supplémentaire par cycle, en alternant les modèles pour préserver la veille rapide.
-    models = sorted((model,cap) for (kind,model),cap in thresholds.items() if kind == "PC" and model.removesuffix(" 16go").removesuffix(" 24go").removesuffix(" 32go") in SALAD_VRAM)
+    models = sorted((model,cap) for (kind,model),cap in thresholds.items() if kind == "PC" and re.sub(r" \d+go$", "", model) in SALAD_VRAM)
     if not models:
         return
     db.execute("""CREATE TABLE IF NOT EXISTS price_cursor
