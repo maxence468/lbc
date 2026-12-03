@@ -81,7 +81,7 @@ VIDEO_LABEL = r"(?:vram|memoire (?:video|graphique|dediee))"
 
 def memory_claims(text, model):
     # Exiger un modèle adjacent ou une mention explicite de mémoire vidéo.
-    capacity = r"(2|3|4|6|8|10|11|12|16|20|24|32|48)\s*" + MEMORY_UNIT
+    capacity = r"(2|3|4|6|8|10|11|12|16|20|24|32|48|72|96)\s*" + MEMORY_UNIT
     reference = r"\b" + r"\s*".join(model.split()[1:]) + r"\s*[-,:/(]?\s*"
     found = set(re.findall(reference + capacity + r"(?!\s*(?:de )?(?:ram|ddr[345]))", text, re.I))
     found.update(re.findall(r"\b" + VIDEO_LABEL + r"\s*[:=]?\s*" + capacity, text, re.I))
@@ -105,7 +105,20 @@ def normalize(value):
     )
 
 
+WORKSTATION = re.compile(
+    r"\b(?:rtx\s*pro\s*(?:4000|5000|6000)|rtx\s*a(?:5000|6000)|"
+    r"rtx\s*(?:2000|4000|4500|5000|6000)\s+(?:sff\s+)?ada|quadro\s+rtx\s*6000|titan\s+rtx)\b", re.I)
+
+
+def workstation_name(match):
+    words = match.group().lower().replace("sff", "")
+    words = re.sub(r"(rtx|pro)(?=[a-z0-9])", r"\1 ", words)
+    return " ".join(words.split())
+
+
 def model_names(value):
+    professional = {workstation_name(m) for m in WORKSTATION.finditer(value)}
+    value = WORKSTATION.sub(" ", value)
     names = {
         f"{match[1].lower()} {match[2]}" + (" " + " ".join(match[3].lower().split()) if match[3] else "")
         for match in MODEL.finditer(value)
@@ -125,7 +138,7 @@ def model_names(value):
         number, suffix = m.groups()
         family = "rx" if number.endswith("00") or number in {"9060", "9070"} else "gtx" if number.startswith("1") else "rtx"
         names.add(f"{family} {number}" + (" " + suffix.lower().replace("tisuper","ti super") if suffix else ""))
-    return names
+    return professional | names
 
 
 def ad_link(href):
@@ -266,7 +279,8 @@ def read_photo(page, url, engine):
 
 def photo_models(ocr_text):
     text = normalize(ocr_text)
-    names = {m for match in MODEL.finditer(text) for m in model_names(match.group())}
+    names = {m for match in MODEL.finditer(WORKSTATION.sub(" ", text)) for m in model_names(match.group())}
+    names.update(workstation_name(m) for m in WORKSTATION.finditer(text))
     if re.search(r"\bgpu[ -]?z\b", text) or ("graphics card" in text and "device id" in text):
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         for i, line in enumerate(lines):
@@ -402,6 +416,8 @@ def fetch(page, url):
         return read_ads(page.content())
 
 
+TITLE_HS = re.compile(r"(?<![a-z])h[.\s_-]*s(?![a-z])|\bhors[ -]+service\b", re.I)
+
 FAULT = re.compile(r"\b(?:hs|hors service|pour (?:les )?pieces|defectueu\w*|en panne|ne fonctionne (?:plus|pas))\b")
 OTHER_PART = re.compile(r"\b(carte mere|alimentation|processeur|disque dur|ssd|boitier|ancien pc|ancien ordinateur)\s*(?:(?:est|etait|semble|tombe[e]?|a fini)\s+)*[:=-]?\s*$")
 WORKING = re.compile(r"\b(?:fonctionne (?:bien|parfaitement)|fonctionnel(?:le)?|testee? (?:et |ok)|en parfait etat de marche)\b")
@@ -441,6 +457,10 @@ SALAD_VRAM = {
     "rtx 5080": 16, "rtx 5090": 32,
     "rx 7800 xt": 16, "rx 7900 xt": 20, "rx 7900 xtx": 24,
     "rx 9060 xt": 16, "rx 9070 xt": 16,
+    "rtx a5000": 24, "rtx a6000": 48, "quadro rtx 6000": 24, "titan rtx": 24,
+    "rtx 2000 ada": 16, "rtx 4000 ada": 20, "rtx 4500 ada": 24,
+    "rtx 5000 ada": 32, "rtx 6000 ada": 48, "rtx pro 4000": 24,
+    "rtx pro 5000": 48, "rtx pro 6000": 96,
 }
 DUAL_CAPACITY = {"rtx 4060 ti", "rtx 5060 ti", "rx 9060 xt"}
 
@@ -457,6 +477,8 @@ def salad_memory(ad, model, kind):
     expected = SALAD_VRAM.get(model)
     fragments = (ad.title, ad.details, ad.photo_model)
     claims = set().union(*(memory_claims(normalize(fragment), model) for fragment in fragments))
+    if model == "rtx pro 5000":
+        return next(iter(claims)) if claims in ({48}, {72}) else 0
     if not expected or (claims and claims != {expected}):
         return 0
     if model in DUAL_CAPACITY:
@@ -479,6 +501,8 @@ def classify(announcement):
     title, price, link, details = announcement[:4]
     title = normalize(title)
     text = title + " " + normalize(details)
+    if TITLE_HS.search(title):
+        return None, "matériel vendu signalé défectueux"
     if offers_trade(text):
         return None, "échange proposé"
     if price <= 1 or EXCLUDED.search(title):
@@ -654,6 +678,9 @@ def retry_notifications(state, endpoint):
                 if not row:
                     return
                 key, title, price, link, cap, total, remote, priority = row
+                if TITLE_HS.search(title):
+                    db.execute("DELETE FROM pending WHERE id=?", (key,))
+                    continue
                 try:
                     if remote and not endpoint:
                         raise ConnectionError("Sujet ntfy absent")
