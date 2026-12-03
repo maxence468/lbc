@@ -64,12 +64,34 @@ def number(value, lower, upper):
     return n if lower <= n <= upper else None
 
 
+LYON = (45.7578, 4.8320)
+DEFAULT_PICKUP_AREA = (*LYON, 30)
+PICKUP = r"(?:remise? (?:en )?mains? propres?|(?:en )?mains? propres?|retrait(?: sur place)?|a (?:retirer|recuperer|venir chercher) sur place|a venir chercher|a recuperer|sur place)"
+
+
+def delivery_mode(ad):
+    text = normalize(ad.title + " " + ad.details).replace("’", "'")
+    no_shipping = re.search(r"\b(?:(?:pas|plus|aucun[e]?|sans)\s+(?:d[' ]|de )?(?:envoi|expedition|livraison)|"
+                            r"(?:envoi|expedition|livraison)\s+(?:impossible|refuse[e]?|non disponible)|"
+                            r"(?:je )?n.envoie (?:pas|plus))\b", text)
+    only = r"(?:uniquement|seulement|exclusivement|obligatoire)"
+    exclusive = re.search(r"\b(?:" + only + r"\s+(?:en )?" + PICKUP + "|" + PICKUP + r"\s+" + only + r")\b", text)
+    if no_shipping or exclusive:
+        return "retrait uniquement"
+    if re.search(r"\b(?:envoi|expedition|livraison)\s+(?:aussi |egalement )?(?:possible|acceptee?|disponible)|"
+                 r"\bou (?:par )?(?:envoi|expedition|livraison)\b", text):
+        return "livraison possible"
+    if ad.shipping:
+        return ad.shipping
+    return "retrait uniquement" if re.search(r"\b" + PICKUP + r"\b", text) else ""
+
+
 def within_radius(ad, area):
     if not area:
         return True
     lat, lon, km = area
     if ad.latitude is None or ad.longitude is None:
-        return False
+        return (lat, lon) == LYON and bool(re.fullmatch(r"lyon(?:\s+\d{1,2}(?:er|e|eme)?(?: arrondissement)?)?", normalize(ad.city).strip()))
     a, b = map(math.radians, (lat, ad.latitude))
     arc = math.sin((b-a)/2)**2 + math.cos(a)*math.cos(b)*math.sin(math.radians(ad.longitude-lon)/2)**2
     return 12742 * math.asin(math.sqrt(min(1, arc))) <= km
@@ -611,6 +633,8 @@ def load_config(path):
                 number(area["rayon_km"], 0, 20040))
         if None in area:
             raise ValueError("Coordonnées ou rayon de retrait invalides.")
+    else:
+        area = DEFAULT_PICKUP_AREA
     spacing = data.get("delai_entre_pages_secondes", 60)
     if type(spacing) is not int or spacing < 1:
         raise ValueError("delai_entre_pages_secondes doit être un entier positif.")
@@ -666,6 +690,9 @@ def migrate_priority(db):
     if "salad_checked" not in columns:
         db.execute("ALTER TABLE pending ADD COLUMN salad_checked INTEGER DEFAULT 0")
         db.execute("DELETE FROM pending WHERE salad_checked=0")
+    if "pickup_checked" not in columns:
+        db.execute("ALTER TABLE pending ADD COLUMN pickup_checked INTEGER DEFAULT 0")
+        db.execute("DELETE FROM pending WHERE pickup_checked=0")
     if "priority" not in columns:
         db.execute("ALTER TABLE pending ADD COLUMN priority INTEGER NOT NULL DEFAULT 3")
 
@@ -931,7 +958,8 @@ def handle_results(state, ads, thresholds, ntfy_url, budget=None, area=None, rep
                 continue
             if budget is not None:
                 limit = min(limit, budget)
-            pickup_only = ad.shipping in {"remise en main propre", "retrait uniquement"}
+            mode = delivery_mode(ad)
+            pickup_only = mode in {"remise en main propre", "retrait uniquement"}
             if pickup_only and not within_radius(ad, area):
                 report[ad.link] = (ad.title, "retrait hors rayon ou lieu inconnu")
                 db.execute("DELETE FROM pending WHERE id=?", (ad_id,))
@@ -950,7 +978,7 @@ def handle_results(state, ads, thresholds, ntfy_url, budget=None, area=None, rep
             title, price, link, details = ad[:4]
             text = normalize(title + " " + details)
             notes = [part for part in (cpu.upper(), f"{ram} Go RAM" if ram else "", f"SSD {ssd} Go" if ssd else "") if part]
-            notes.extend([getattr(ad, "city", "") or "ville inconnue", getattr(ad, "shipping", "") or "livraison à vérifier"])
+            notes.extend([getattr(ad, "city", "") or "ville inconnue", mode or "livraison à vérifier"])
             notes.append(f"{memory} Go VRAM" if memory else "mémoire vidéo à vérifier")
             if ad.buyer_fee is None:
                 notes.append("frais acheteur à vérifier")
@@ -986,7 +1014,7 @@ def handle_results(state, ads, thresholds, ntfy_url, budget=None, area=None, rep
                     notes.append("prioritaire : au moins 30 % sous la médiane")
             label = f"{kind} · {model.upper()} · {title} · {' · '.join(notes)} ({reason})"
             db.execute("INSERT OR IGNORE INTO deals VALUES (?,?,?,?,?,?,?)",(ad_id,total_cents,now,label,str(price),link,listing_id))
-            db.execute("""INSERT INTO pending(id,title,price,link,cap,total,remote,retry,priority,salad_checked) VALUES (?,?,?,?,?,?,?,0,?,1)
+            db.execute("""INSERT INTO pending(id,title,price,link,cap,total,remote,retry,priority,salad_checked,pickup_checked) VALUES (?,?,?,?,?,?,?,0,?,1,1)
                 ON CONFLICT(id) DO UPDATE SET title=excluded.title, price=excluded.price,
                 link=excluded.link,cap=excluded.cap,total=excluded.total,priority=excluded.priority""",
                 (ad_id,label,str(price),link,str(limit),total_cents,bool(ntfy_url),priority))
