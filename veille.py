@@ -75,14 +75,19 @@ def within_radius(ad, area):
     return 12742 * math.asin(math.sqrt(min(1, arc))) <= km
 
 
-def video_memory(text, model):
+def memory_claims(text, model):
     # Exiger un modèle adjacent ou une mention explicite de mémoire vidéo.
     capacity = r"(2|3|4|6|8|10|11|12|16|20|24|32|48)\s*(?:go|gb)\b"
     reference = r"\b" + r"\s*".join(model.split()[1:]) + r"\s*[-,:/(]?\s*"
     found = set(re.findall(reference + capacity + r"(?!\s*(?:de )?(?:ram|ddr[345]))", text, re.I))
     found.update(re.findall(r"\bvram\s*[:=]?\s*" + capacity, text, re.I))
     found.update(re.findall(capacity + r"\s*(?:gddr|vram)", text, re.I))
-    return int(found.pop()) if len(found) == 1 else 0
+    return {int(n) for n in found}
+
+
+def video_memory(text, model):
+    found = memory_claims(text, model)
+    return found.pop() if len(found) == 1 else 0
 
 
 class PageError(Exception):
@@ -424,10 +429,48 @@ def condition(ad, kind):
     return "sans défaut signalé"
 
 
+# GeForce de bureau retenues pour les conteneurs Salad (catalogue du 24/11/2026).
+SALAD_VRAM = {
+    "rtx 3090": 24, "rtx 3090 ti": 24, "rtx 4060 ti": 16,
+    "rtx 4070 ti super": 16, "rtx 4080": 16, "rtx 4080 super": 16,
+    "rtx 4090": 24, "rtx 5060 ti": 16, "rtx 5070 ti": 16,
+    "rtx 5080": 16, "rtx 5090": 32,
+}
+DUAL_CAPACITY = {"rtx 4060 ti", "rtx 5060 ti"}
+
+
+def offers_trade(text):
+    text = text.replace("’", "'")
+    text = re.sub(r"\b(?:(?:pas|plus|aucune?)\s+(?:d'|de\s+)?|sans |refuse (?:les |tout )?)echanges?\b|"
+                  r"\bechanges?\s*[:=-]?\s*(?:refuses?|impossibles?|non acceptes?|non)\b", " ", text)
+    return bool(re.search(r"\b(?:echang(?:e|es|er|erais)|troc\w*|swap|trade|contre (?:une? |deux )?(?:pc|rtx|gtx|rx|carte graphique|console|ps5))\b", text))
+
+
+def salad_memory(ad, model, kind):
+    expected = SALAD_VRAM.get(model)
+    fragments = (ad.title, ad.details, ad.photo_model)
+    claims = set().union(*(memory_claims(normalize(fragment), model) for fragment in fragments))
+    if not expected or (claims and claims != {expected}):
+        return 0
+    if model in DUAL_CAPACITY:
+        if claims != {16}:
+            return 0
+        if kind == "PC":
+            text = normalize(" ".join(fragments))
+            explicit = re.search(r"\bvram\s*[:=]?\s*16\s*(?:go|gb)|16\s*(?:go|gb)\s*(?:de )?(?:vram|gddr)", text)
+            gpu_line = re.search(r"(?:carte graphique|gpu)\s*[:=-]?\s*(?:nvidia\s+)?(?:geforce\s+)?(?:rtx\s*)?"
+                                 + model.split()[1] + r"\s*ti\s*[-:(]?\s*16\s*(?:go|gb)\b(?!\s*(?:de )?(?:ram|ddr))", text)
+            if not (explicit or gpu_line or video_memory(ad.photo_model,model)==16):
+                return 0
+    return expected
+
+
 def classify(announcement):
     title, price, link, details = announcement[:4]
     title = normalize(title)
     text = title + " " + normalize(details)
+    if offers_trade(text):
+        return None, "échange proposé"
     if price <= 1 or EXCLUDED.search(title):
         return None, "titre exclu ou prix symbolique"
     if re.search(r"\b(sans (?:gpu|carte graphique)|laptop|portable)\b", text):
@@ -452,7 +495,12 @@ def classify(announcement):
         kind = "GPU"
     if condition(announcement, kind) == "défectueux":
         return None, "matériel vendu signalé défectueux"
-    return (kind, models.pop()), ""
+    model = models.pop()
+    if model not in SALAD_VRAM or re.search(r"\b(?:4090|5090)\s*d(?:\s*v2)?\b|\b(?:mobile|max-q|notebook|egpu)\b", text):
+        return None, "GPU hors sélection Salad"
+    if not salad_memory(announcement, model, kind):
+        return None, "VRAM dédiée insuffisante ou variante incertaine"
+    return (kind, model), ""
 
 
 def identify(announcement):
@@ -528,6 +576,7 @@ def load_config(path):
     spacing = data.get("delai_entre_pages_secondes", 60)
     if type(spacing) is not int or spacing < 1:
         raise ValueError("delai_entre_pages_secondes doit être un entier positif.")
+    terms = [term for term in terms if normalize(term).strip() not in {"gtx", "radeon rx"}]
     return (list(dict.fromkeys(search_pages(url.geturl(), terms))), depth), interval, thresholds, ntfy_url, Decimal(str(budget)) if budget else None, area, spacing
 
 
@@ -575,7 +624,11 @@ def listing_key(db, ad_id, ad):
 
 
 def migrate_priority(db):
-    if "priority" not in {row[1] for row in db.execute("PRAGMA table_info(pending)")}:
+    columns = {row[1] for row in db.execute("PRAGMA table_info(pending)")}
+    if "salad_checked" not in columns:
+        db.execute("ALTER TABLE pending ADD COLUMN salad_checked INTEGER DEFAULT 0")
+        db.execute("DELETE FROM pending WHERE salad_checked=0")
+    if "priority" not in columns:
         db.execute("ALTER TABLE pending ADD COLUMN priority INTEGER NOT NULL DEFAULT 3")
 
 
@@ -746,7 +799,7 @@ def handle_results(state, ads, thresholds, ntfy_url, budget=None, area=None, rep
             identity, why = classify(ad)
             report.pop(ad.link, None)
             if not identity:
-                if why == "matériel vendu signalé défectueux":
+                if why in {"matériel vendu signalé défectueux", "échange proposé", "GPU hors sélection Salad", "VRAM dédiée insuffisante ou variante incertaine"}:
                     old_key = db.execute("SELECT original FROM relists WHERE latest=?", (ad_id,)).fetchone()
                     bad_id = old_key[0] if old_key else ad_id
                     db.execute("DELETE FROM pending WHERE id=?", (bad_id,))
@@ -765,7 +818,10 @@ def handle_results(state, ads, thresholds, ntfy_url, budget=None, area=None, rep
                 db.execute("INSERT OR IGNORE INTO uncertain_offers VALUES (?)", (ad_id,))
             else:
                 db.execute("DELETE FROM uncertain_offers WHERE id=?", (ad_id,))
-            memory = video_memory(normalize(ad.title + " " + ad.details + " " + ad.photo_model), model)
+            memory = salad_memory(ad, model, kind)
+            if not memory:
+                report[ad.link] = (ad.title, "VRAM dédiée incertaine")
+                continue
             variant = f"{model} {memory}go" if memory else f"{model} vram inconnue"
             cents = int(ad[1] * 100)
             old = db.execute("SELECT cents FROM offers WHERE id=?", (ad_id,)).fetchone()
@@ -889,7 +945,7 @@ def handle_results(state, ads, thresholds, ntfy_url, budget=None, area=None, rep
                     notes.append("prioritaire : au moins 30 % sous la médiane")
             label = f"{kind} · {model.upper()} · {title} · {' · '.join(notes)} ({reason})"
             db.execute("INSERT OR IGNORE INTO deals VALUES (?,?,?,?,?,?,?)",(ad_id,total_cents,now,label,str(price),link,listing_id))
-            db.execute("""INSERT INTO pending(id,title,price,link,cap,total,remote,retry,priority) VALUES (?,?,?,?,?,?,?,0,?)
+            db.execute("""INSERT INTO pending(id,title,price,link,cap,total,remote,retry,priority,salad_checked) VALUES (?,?,?,?,?,?,?,0,?,1)
                 ON CONFLICT(id) DO UPDATE SET title=excluded.title, price=excluded.price,
                 link=excluded.link,cap=excluded.cap,total=excluded.total,priority=excluded.priority""",
                 (ad_id,label,str(price),link,str(limit),total_cents,bool(ntfy_url),priority))
@@ -918,7 +974,7 @@ def process_page(page, state, ads, thresholds, endpoint, budget, area, report, s
 
 def catch_up(page, db, state, root, thresholds, endpoint, budget, area, report, reader=fetch):
     # Une page supplémentaire par cycle, en alternant les modèles pour préserver la veille rapide.
-    models = sorted((model,cap) for (kind,model),cap in thresholds.items() if kind == "PC")
+    models = sorted((model,cap) for (kind,model),cap in thresholds.items() if kind == "PC" and model.removesuffix(" 16go").removesuffix(" 24go").removesuffix(" 32go") in SALAD_VRAM)
     if not models:
         return
     db.execute("""CREATE TABLE IF NOT EXISTS price_cursor
