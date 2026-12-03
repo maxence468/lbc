@@ -1043,28 +1043,37 @@ def process_page(page, state, ads, thresholds, endpoint, budget, area, report, s
 
 def catch_up(page, db, state, root, thresholds, endpoint, budget, area, report, reader=fetch):
     # Une page supplémentaire par cycle, en alternant les modèles pour préserver la veille rapide.
-    models = sorted((model,cap) for (kind,model),cap in thresholds.items() if kind == "PC" and re.sub(r" \d+go$", "", model) in SALAD_VRAM)
-    if not models:
-        return
+    searches = {(kind,model): cap for (kind,model),cap in thresholds.items()
+                if re.sub(r" \d+go$", "", model) in SALAD_VRAM}
+    for model in SALAD_VRAM:
+        searches.setdefault(("GPU",model), None)
     db.execute("""CREATE TABLE IF NOT EXISTS price_cursor
                   (url TEXT PRIMARY KEY, next_page INTEGER, visited INTEGER, signature TEXT)""")
     cursors = {url:(n,t,sig) for url,n,t,sig in db.execute("SELECT * FROM price_cursor")}
     parsed = urlsplit(root)
     base = dict(parse_qsl(parsed.query))
-    candidates = []
-    for model,cap in models:
-        ceiling = min(cap,budget) if budget is not None else cap
-        query = dict(base, category="15", computer_type="desktop", text=model,
-                     sort="price", order="asc", price=f"min-{int(ceiling)}")
+    candidates = {}
+    for (kind,model),cap in searches.items():
+        query = dict(base, text=model, sort="price", order="asc")
+        if kind == "PC":
+            query.update(category="15", computer_type="desktop")
+        else:
+            query["category"] = "83"
+            query.pop("computer_type", None)
+        ceilings = [value for value in (cap,budget) if value is not None]
+        if ceilings:
+            query["price"] = f"min-{int(min(ceilings))}"
         query.pop("page", None)
         source = parsed._replace(query=urlencode(query)).geturl()
         number,visited,signature = cursors.get(source,(1,0,""))
-        candidates.append((visited,source,number,signature))
-    _,source,number,previous = min(candidates)
+        candidates.setdefault(kind, []).append((visited,source,number,signature))
+    # Alterner cartes et tours même si les deux listes ont des tailles différentes.
+    kind = min(candidates, key=lambda k: (max(item[0] for item in candidates[k]), k))
+    _,source,number,previous = min(candidates[kind])
     ads = reader(page, source if number == 1 else f"{source}&page={number}")
     process_page(page, state, ads, thresholds, endpoint, budget, area, report, source)
     signature = hashlib.sha256(",".join(sorted(ads)).encode()).hexdigest()
-    next_page = number+1 if ads and signature != previous else 1
+    next_page = number+1 if kind == "PC" and ads and signature != previous else 1
     with db:
         db.execute("INSERT OR REPLACE INTO price_cursor VALUES (?,?,?,?)",
                    (source,next_page,time.time_ns(),signature if next_page > 1 else ""))
