@@ -106,7 +106,7 @@ def normalize(value):
 
 
 WORKSTATION = re.compile(
-    r"\b(?:rtx\s*pro\s*(?:4000|5000|6000)|rtx\s*a(?:5000|6000)|"
+    r"\b(?:rtx\s*pro\s*(?:4000|5000|6000)|rtx\s*a(?:2000|5000|6000)|"
     r"rtx\s*(?:2000|4000|4500|5000|6000)\s+(?:sff\s+)?ada|quadro\s+rtx\s*6000|titan\s+rtx)\b", re.I)
 
 
@@ -451,6 +451,9 @@ def condition(ad, kind):
 
 # Cartes de bureau retenues pour les conteneurs Salad (catalogue du 24/11/2026).
 SALAD_VRAM = {
+    "rtx 3060": 12, "rtx 3080": 12, "rtx 3080 ti": 12,
+    "rtx 4070": 12, "rtx 4070 super": 12, "rtx 4070 ti": 12,
+    "rtx 5070": 12, "rtx a2000": 12,
     "rtx 3090": 24, "rtx 3090 ti": 24, "rtx 4060 ti": 16,
     "rtx 4070 ti super": 16, "rtx 4080": 16, "rtx 4080 super": 16,
     "rtx 4090": 24, "rtx 5060 ti": 16, "rtx 5070 ti": 16,
@@ -462,7 +465,7 @@ SALAD_VRAM = {
     "rtx 5000 ada": 32, "rtx 6000 ada": 48, "rtx pro 4000": 24,
     "rtx pro 5000": 48, "rtx pro 6000": 96,
 }
-DUAL_CAPACITY = {"rtx 4060 ti", "rtx 5060 ti", "rx 9060 xt"}
+DUAL_CAPACITY = {"rtx 3060", "rtx 3080", "rtx a2000", "rtx 4060 ti", "rtx 5060 ti", "rx 9060 xt"}
 
 
 def offers_trade(text):
@@ -482,17 +485,18 @@ def salad_memory(ad, model, kind):
     if not expected or (claims and claims != {expected}):
         return 0
     if model in DUAL_CAPACITY:
-        if claims != {16}:
+        if claims != {expected}:
             return 0
         if kind == "PC":
             text = normalize(" ".join(fragments))
-            explicit = re.search(VIDEO_LABEL + r"\s*[:=]?\s*16\s*" + MEMORY_UNIT + r"|16\s*" + MEMORY_UNIT + r"\s*(?:de )?(?:gddr|" + VIDEO_LABEL + ")", text)
+            amount = str(expected) + r"\s*" + MEMORY_UNIT
+            explicit = re.search(VIDEO_LABEL + r"\s*[:=]?\s*" + amount + "|" + amount + r"\s*(?:de )?(?:gddr|" + VIDEO_LABEL + ")", text)
             gpu_line = re.search(r"(?:carte graphique|gpu)\s*[:=-]?\s*(?:(?:nvidia|geforce|amd|radeon)\s+)*(?:(?:rtx|rx)\s*)?"
-                                 + r"\s*".join(model.split()[1:]) + r"\s*[-:(]?\s*16\s*" + MEMORY_UNIT + r"(?!\s*(?:de )?(?:ram|ddr))", text)
+                                 + r"\s*".join(model.split()[1:]) + r"\s*[-:(]?\s*" + amount + r"(?!\s*(?:de )?(?:ram|ddr))", text)
             # "4060 Ti 16G / 32 Go DDR4" distingue les deux capacités.
             system_ram = pc_specs(text)[1]
             separate_ram = system_ram > 0 and system_ram != expected
-            if not (explicit or gpu_line or separate_ram or video_memory(ad.photo_model,model)==16):
+            if not (explicit or gpu_line or separate_ram or video_memory(ad.photo_model,model)==expected):
                 return 0
     return expected
 
