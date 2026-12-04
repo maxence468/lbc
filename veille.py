@@ -30,7 +30,18 @@ ROOT = Path(__file__).resolve().parent
 SITE = "https://www.leboncoin.fr"
 AD_PATH = re.compile(r"/ad/[^/]+/(\d+)/?")
 MODEL = re.compile(r"\b(rtx|gtx|rx)\s*(\d{4})(?!\d)(?:\s*[- ]?\s*(ti(?:\s*super)?|super|xtx?|gre))?\b", re.I)
-PRICE = re.compile(r"(\d+(?:[ .]\d{3})*(?:,\d{1,2})?)\s*€")
+MONEY = r"((?:\d{1,3}(?:[ .]\d{3})+|\d+)(?:[.,]\d{1,2})?)"
+PRICE = re.compile(MONEY + r"\s*€")
+
+
+def euro_amount(value):
+    value = value.replace(" ", "")
+    if "," in value:
+        return Decimal(value.replace(".", "").replace(",", "."))
+    if re.search(r"\.\d{1,2}$", value):
+        whole, fraction = value.rsplit(".", 1)
+        return Decimal(whole.replace(".", "") + "." + fraction)
+    return Decimal(value.replace(".", ""))
 EXCLUDED = re.compile(
     r"\b("
     r"boite (?:seule|vide)|emballage seul|vendu[e]?|waterblock|backplate|"
@@ -221,12 +232,13 @@ class SearchPage(HTMLParser):
         chunks = [" ".join(chunk.split()) for chunk in self.chunks]
         title = " ".join(self.heading) or next((chunk for chunk in chunks if model_names(chunk)), "")
         all_text = " ".join(chunks)
-        labeled = re.search(r"\bprix\s*:\s*" + PRICE.pattern, all_text, re.I)
-        separate = next((match for chunk in chunks if (match := PRICE.fullmatch(chunk))), None)
-        price = labeled or separate
+        labeled = {euro_amount(match[1]) for match in
+                   re.finditer(r"\bprix\s*:\s*" + PRICE.pattern, all_text, re.I)}
+        amounts = {euro_amount(match[1]) for chunk in chunks if (match := PRICE.fullmatch(chunk))}
+        prices = labeled or amounts
+        price = prices.pop() if len(prices) == 1 else None
         if title and price:
-            amount = Decimal(price[1].replace(" ", "").replace(".", "").replace(",", "."))
-            self.cards[ad_id] = Ad(title, amount, url, all_text)
+            self.cards[ad_id] = Ad(title, price, url, all_text)
         self.link = None
 
 
@@ -240,6 +252,7 @@ def read_ads(html):
         except (ValueError, AttributeError):
             items = None
         if isinstance(items, list):
+            structured = {}
             for item in items:
                 if not isinstance(item, dict):
                     continue
@@ -247,7 +260,7 @@ def read_ads(html):
                 prices = item.get("price")
                 title = item.get("subject")
                 if link and isinstance(title, str) and isinstance(prices, list) and prices:
-                    if type(prices[0]) in {int, float}:
+                    if type(prices[0]) in {int, float} and Decimal(str(prices[0])).is_finite():
                         ad_id, url = link
                         location = item.get("location") or {}
                         delivery = item.get("delivery") or {}
@@ -263,7 +276,7 @@ def read_ads(html):
                         if attrs.get("computer_type") == "laptop":
                             body += " · ordinateur portable"
                         fee = (item.get("buyer_fee") or {}).get("amount")
-                        page.cards[ad_id] = Ad(title, Decimal(str(prices[0])), url, body,
+                        structured[ad_id] = Ad(title, Decimal(str(prices[0])), url, body,
                             location.get("city") or "", shipping_label,
                             Decimal(fee) / 100 if type(fee) is int and fee >= 0 else None,
                             number(location.get("lat"), -90, 90), number(location.get("lng"), -180, 180),
@@ -271,8 +284,8 @@ def read_ads(html):
                             str((item.get("owner") or {}).get("user_id") or (item.get("owner") or {}).get("store_id") or ""),
                             publication_time(item.get("first_publication_date")),
                             photo_urls(item.get("images") or {}))
-            if not items:
-                return page.cards
+            if structured or not items:
+                return structured
     if page.cards or "aucune annonce ne correspond" in normalize(html):
         return page.cards
     raise PageError("Aucune annonce lisible. Vérifie que le lien ouvre bien les résultats dans ton navigateur.")
@@ -542,7 +555,12 @@ def classify(announcement):
         return None, "échange proposé"
     if price <= 1 or EXCLUDED.search(title):
         return None, "titre exclu ou prix symbolique"
-    if re.search(r"\b(sans (?:gpu|carte graphique)|laptop|portable)\b", text):
+    if re.search(r"\b(?:reserv[eé]e?|a reparer|pour pieces|ne demarre (?:plus|pas))\b", title) or re.search(
+            r"\b(?:carte|pc|tour|gpu|annonce) (?:est |deja )?(?:vendu[e]?|reserve[e]?)\b(?!\s+(?:avec|sans|dans|pour|en|par|a)\b)", text):
+        return None, "matériel indisponible ou à réparer"
+    if re.search(r"\b(?:waterblock|backplate|ventilateurs? (?:de remplacement|pour)|kit de refroidissement|boite vide)\b", title):
+        return None, "accessoire"
+    if re.search(r"\b(sans (?:la |le )?(?:gpu|carte graphique|rtx|gtx|radeon)|(?:gpu|carte graphique) (?:non inclu[se]*|en option)|laptop|portable)\b", text):
         return None, "matériel exclu ou incomplet"
     if re.match(r"(?:ventilateur|support|boitier vide|alimentation|cable|radiateur|watercooling|ventirad|ecran|clavier)\b", title):
         return None, "matériel exclu ou incomplet"
@@ -704,6 +722,9 @@ def migrate_priority(db):
         db.execute("DELETE FROM pending WHERE pickup_checked=0")
     if "priority" not in columns:
         db.execute("ALTER TABLE pending ADD COLUMN priority INTEGER NOT NULL DEFAULT 3")
+    if "verified_at" not in columns:
+        db.execute("ALTER TABLE pending ADD COLUMN verified_at INTEGER")
+    db.execute("DELETE FROM pending WHERE verified_at IS NULL OR verified_at<?", (int(time.time())-86400,))
 
 
 def retry_notifications(state, endpoint):
@@ -747,13 +768,13 @@ def publication_time(value):
 
 def actual_price(ad):
     text = normalize(ad.title + " " + ad.details)
-    money = r"(\d+(?:[ .]\d{3})*(?:,\d{1,2})?)\s*(?:€|euros?\b)"
+    money = MONEY + r"\s*(?:€|euros?\b)"
     whole = r"(?:tour complete|pc complet|ordinateur complet|prix total|prix de la tour|prix du pc)"
-    explicit = re.findall(r"\b" + whole + r"\s*(?:(?:est|a|de|au prix de)\s+)?[:=–-]?\s*" + money, text)
+    explicit = re.findall(r"\b" + whole + r"\s*(?:(?:est de|est a|est|a|de|au prix de)\s+)?[:=–-]?\s*" + money, text)
     explicit += re.findall(money + r"\s+pour (?:la |le |l.)?" + whole, text)
-    totals = {Decimal(n.replace(" ", "").replace(".", "").replace(",", ".")) for n in explicit}
+    totals = {euro_amount(n) for n in explicit}
     payment_text = re.sub(r"\b(?:sans|aucun|pas d[’'])\s*(?:acompte|arrhes)\b", "", text)
-    bait = re.search(r"\b(?:acompte|arrhes|par mois|mensualite|a partir de|prix (?:fictif|symbolique)|prix par (?:piece|unite))\b|/\s*mois\b", payment_text)
+    bait = re.search(r"\b(?:acompte|arrhes|par mois|mensualite|a partir de|faire (?:une )?offre|proposez (?:un |votre )?prix|prix (?:fictif|symbolique|indicatif|non representatif)|prix par (?:piece|unite))\b|/\s*mois\b", payment_text)
     if len(totals) > 1:
         return None, "plusieurs prix totaux possibles"
     if totals:
@@ -857,9 +878,14 @@ def handle_results(state, ads, thresholds, ntfy_url, budget=None, area=None, rep
                    first_source INTEGER, PRIMARY KEY(id,source))""")
         db.execute("CREATE TABLE IF NOT EXISTS deals(id TEXT,total INTEGER,found INTEGER,label TEXT,price TEXT,link TEXT,listing_id TEXT,PRIMARY KEY(id,total))")
         db.execute("CREATE INDEX IF NOT EXISTS deals_listing ON deals(listing_id)")
+        db.execute("""CREATE TABLE IF NOT EXISTS current_deals(
+            id TEXT PRIMARY KEY, listing_id TEXT, kind TEXT, model TEXT, title TEXT, detail TEXT,
+            price_cents INTEGER, total INTEGER, found INTEGER, seen INTEGER, link TEXT)""")
+        db.execute("DELETE FROM current_deals WHERE seen<?", (now-86400,))
         migrate_priority(db)
         db.execute("CREATE TABLE IF NOT EXISTS uncertain_offers(id TEXT PRIMARY KEY)")
         candidates = {}
+        accepted = set()
         for ad_id, ad in ads.items():
             db.execute("""INSERT OR IGNORE INTO discovery SELECT ?,?,?,?,NOT EXISTS
                        (SELECT 1 FROM discovery WHERE id=?)""",(ad_id,source,now,ad.published,ad_id))
@@ -876,11 +902,12 @@ def handle_results(state, ads, thresholds, ntfy_url, budget=None, area=None, rep
             identity, why = classify(ad)
             report.pop(ad.link, None)
             if not identity:
-                if why in {"matériel vendu signalé défectueux", "échange proposé", "GPU hors sélection Salad", "VRAM dédiée insuffisante ou variante incertaine"}:
-                    old_key = db.execute("SELECT original FROM relists WHERE latest=?", (ad_id,)).fetchone()
+                # Une ancienne republication ne doit pas invalider sa remplaçante.
+                old_key = db.execute("SELECT original FROM relists WHERE latest=?", (ad_id,)).fetchone()
+                if old_key or not db.execute("SELECT 1 FROM relists WHERE original=? AND latest<>?", (ad_id,ad_id)).fetchone():
                     bad_id = old_key[0] if old_key else ad_id
                     db.execute("DELETE FROM pending WHERE id=?", (bad_id,))
-                    db.execute("DELETE FROM offers WHERE id=?", (bad_id,))
+                    db.execute("INSERT OR IGNORE INTO uncertain_offers VALUES (?)", (bad_id,))
                 report[ad.link] = (ad.title, why)
                 continue
             ad_id, relist = listing_key(db, ad_id, ad)
@@ -933,6 +960,9 @@ def handle_results(state, ads, thresholds, ntfy_url, budget=None, area=None, rep
                 limit -= deduction
                 if deduction:
                     reason += f" réduit de {deduction} € pour la configuration"
+            if limit is not None and len(peers) < 8:
+                limit = (limit * Decimal("0.85")).quantize(Decimal("0.01"))
+                reason += ", marge de 15 % faute de comparables suffisants"
             if len(peers) >= 8:
                 typical = Decimal(str(median(peers))) / 100
                 market_limit = (typical * Decimal("0.80")).quantize(Decimal("0.01"))
@@ -957,7 +987,7 @@ def handle_results(state, ads, thresholds, ntfy_url, budget=None, area=None, rep
                 cap = thresholds.get((kind, variant), thresholds.get((kind, model)))
                 if cap is not None:
                     gpu_limit = min(gpu_limit, cap)
-                limit = max(limit, gpu_limit) if limit is not None else gpu_limit
+                limit = min(limit, gpu_limit) if limit is not None else gpu_limit
             if kind == "GPU" and reliable_paid is not None:
                 paid_limit = reliable_paid * Decimal("0.80")
                 limit = min(limit, paid_limit) if limit is not None else paid_limit
@@ -979,9 +1009,8 @@ def handle_results(state, ads, thresholds, ntfy_url, budget=None, area=None, rep
                 delta = known_total - reference
                 reason += f" · tour à {abs(delta)} € de {'plus' if delta >= 0 else 'moins'} que le GPU seul"
             total_cents = int(known_total * 100)
-            if known_total > limit or (alerted is not None and total_cents >= alerted):
-                reason = f"{known_total} € avec frais connus, plafond {limit} €" if known_total > limit else "déjà signalée à ce prix ou moins"
-                report[ad.link] = (ad.title, reason)
+            if known_total > limit or status == "à vérifier":
+                report[ad.link] = (ad.title, "état incertain" if status == "à vérifier" else f"{known_total} € avec frais connus, plafond {limit} €")
                 db.execute("DELETE FROM pending WHERE id=?", (ad_id,))
                 continue
             title, price, link, details = ad[:4]
@@ -997,10 +1026,6 @@ def handle_results(state, ads, thresholds, ntfy_url, budget=None, area=None, rep
                 notes.append(f"{known_total} € frais connus inclus")
             if ad.photo_model:
                 notes.append("GPU lu sur photo, à confirmer")
-            if status == "à vérifier":
-                notes.append("état à vérifier")
-            if UNTESTED.search(text):
-                notes.append("ATTENTION : matériel non testé")
             if CARD_ONLY.search(text):
                 notes.append("ATTENTION : prix de la carte seule")
             if price_note:
@@ -1022,11 +1047,26 @@ def handle_results(state, ads, thresholds, ntfy_url, budget=None, area=None, rep
                     priority = 4
                     notes.append("prioritaire : au moins 30 % sous la médiane")
             label = f"{kind} · {model.upper()} · {title} · {' · '.join(notes)} ({reason})"
+            accepted.add(listing_id)
+            db.execute("""INSERT INTO current_deals VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET listing_id=excluded.listing_id,kind=excluded.kind,
+                model=excluded.model,title=excluded.title,detail=excluded.detail,price_cents=excluded.price_cents,
+                found=CASE WHEN current_deals.total<>excluded.total OR current_deals.listing_id<>excluded.listing_id
+                           THEN excluded.found ELSE current_deals.found END,
+                total=excluded.total,seen=excluded.seen,link=excluded.link""",
+                (ad_id,listing_id,kind,model.upper(),title," · ".join(notes)+f" ({reason})",
+                 int(price*100),total_cents,now,now,link))
+            if alerted is not None and total_cents >= alerted:
+                db.execute("DELETE FROM pending WHERE id=?", (ad_id,))
+                continue
             db.execute("INSERT OR IGNORE INTO deals VALUES (?,?,?,?,?,?,?)",(ad_id,total_cents,now,label,str(price),link,listing_id))
-            db.execute("""INSERT INTO pending(id,title,price,link,cap,total,remote,retry,priority,salad_checked,pickup_checked) VALUES (?,?,?,?,?,?,?,0,?,1,1)
+            db.execute("""INSERT INTO pending(id,title,price,link,cap,total,remote,retry,priority,salad_checked,pickup_checked,verified_at) VALUES (?,?,?,?,?,?,?,0,?,1,1,?)
                 ON CONFLICT(id) DO UPDATE SET title=excluded.title, price=excluded.price,
-                link=excluded.link,cap=excluded.cap,total=excluded.total,priority=excluded.priority""",
-                (ad_id,label,str(price),link,str(limit),total_cents,bool(ntfy_url),priority))
+                link=excluded.link,cap=excluded.cap,total=excluded.total,priority=excluded.priority,verified_at=excluded.verified_at""",
+                (ad_id,label,str(price),link,str(limit),total_cents,bool(ntfy_url),priority,now))
+        for rejected in ads.keys() - accepted:
+            db.execute("DELETE FROM pending WHERE link=?", (ads[rejected].link,))
+            db.execute("DELETE FROM current_deals WHERE listing_id=?", (rejected,))
     retry_notifications(state, ntfy_url)
     print(f"{time.strftime('%H:%M:%S')} · {len(ads)} annonce(s) lue(s)", flush=True)
 

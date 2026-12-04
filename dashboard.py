@@ -4,6 +4,7 @@ import sqlite3
 import time
 from contextlib import closing
 from datetime import datetime
+from decimal import Decimal
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,13 +23,14 @@ def snapshot(state, kind, page):
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if "health" in tables:
                 success = db.execute("SELECT max(success) FROM health").fetchone()[0]
-            if "deals" in tables:
-                today = db.execute("SELECT count(*) FROM deals WHERE found>=?", (int(time.time())-86400,)).fetchone()[0]
-                where = " WHERE label LIKE ?" if kind else ""
-                params = (kind + " · %",) if kind else ()
-                count = db.execute("SELECT count(*) FROM deals" + where, params).fetchone()[0]
+            if "current_deals" in tables:
+                since = int(time.time()) - 86400
+                today = db.execute("SELECT count(*) FROM current_deals WHERE found>=? AND seen>=?", (since,since)).fetchone()[0]
+                where = " WHERE seen>=?" + (" AND kind=?" if kind else "")
+                params = (since, kind) if kind else (since,)
+                count = db.execute("SELECT count(*) FROM current_deals" + where, params).fetchone()[0]
                 page = min(page, max(1, (count + PAGE_SIZE - 1) // PAGE_SIZE))
-                rows = db.execute("SELECT label, total, found, link FROM deals" + where +
+                rows = db.execute("SELECT kind,model,title,detail,price_cents,total,seen,link FROM current_deals" + where +
                                   " ORDER BY found DESC, rowid DESC LIMIT ? OFFSET ?",
                                   (*params, PAGE_SIZE, (page-1)*PAGE_SIZE)).fetchall()
     return rows, count, today, success, page
@@ -38,18 +40,19 @@ def date_label(stamp):
     return datetime.fromtimestamp(stamp).strftime("%d/%m à %H:%M")
 
 
+def euros(cents):
+    return f"{Decimal(cents)/100:,.2f}".replace(",", " ").replace(".", ",").removesuffix(",00") + " €"
+
+
 def card(row):
-    label, cents, found, link = row
-    parts = label.split(" · ", 3)
-    kind, model, title, detail = (parts + [""] * 4)[:4]
+    kind, model, title, detail, cents, total, seen, link = row
     target = urlsplit(link or "")
     action = ""
     if target.scheme == "https" and target.hostname in {"www.leboncoin.fr", "leboncoin.fr"}:
         action = f'<a href="{escape(link, quote=True)}" target="_blank" rel="noopener noreferrer">Voir l’annonce ↗</a>'
-    price = f"{cents/100:,.2f}".replace(",", " ").replace(".", ",").removesuffix(",00")
     return f"""<article><div><small>{escape(kind)}　·　{escape(model)}</small>
-    <h3>{escape(title or label)}</h3><time>{date_label(found)}</time></div>
-    <div class="price"><strong>{price} €</strong><small>avec frais connus</small></div>
+    <h3>{escape(title)}</h3><time>Revue le {date_label(seen)}</time></div>
+    <div class="price"><small>Prix vendeur</small><strong>{euros(cents)}</strong><small>{euros(total)} avec frais connus</small></div>
     <details><summary>Détails de détection</summary><p>{escape(detail)}</p></details>{action}</article>"""
 
 
@@ -65,7 +68,7 @@ def render(state, query):
     for number, name in [(page-1, "← Précédente"), (page+1, "Suivante →")]:
         if 1 <= number <= (count + PAGE_SIZE - 1) // PAGE_SIZE:
             nav.append(f'<a href="/?{escape(urlencode(dict(type=kind, page=number)))}">{name}</a>')
-    cards = "".join(map(card, rows)) or "<p class='empty'>Aucune occasion enregistrée pour cette sélection.</p>"
+    cards = "".join(map(card, rows)) or "<p class='empty'>Aucune occasion retenue et revue depuis 24 h pour cette sélection.</p>"
     return f"""<!doctype html><html lang="fr"><meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1"><title>Veille GPU</title>
     <style>
@@ -80,7 +83,7 @@ def render(state, query):
     .price,article>a{{text-align:right}}.price strong{{font-size:1.35rem}}summary{{cursor:pointer}}details p{{overflow-wrap:anywhere}}footer{{margin-top:16px}}
     @media(max-width:540px){{main{{padding:15px 10px}}article{{grid-template-columns:1fr}}.price,article>a{{text-align:left}}}}
     </style><main><header><h1>Veille GPU</h1><div class="stats"><div><small>Dernière lecture réussie</small>
-    <strong>{date_label(success) if success else "En attente"}</strong></div><div><small>Détections sur 24 h</small>
+    <strong>{date_label(success) if success else "En attente"}</strong></div><div><small>Occasions en vue détectées sur 24 h</small>
     <strong>{today}</strong></div></div></header><h2>Occasions détectées</h2><nav aria-label="Type d’annonce">{tabs}</nav>
     {cards}<footer>{' '.join(nav)}</footer></main>
     <script>setInterval(()=>{{if(!document.hidden && !document.querySelector('details[open]') && !window.getSelection().toString()) location.reload()}},60000)</script></html>"""
