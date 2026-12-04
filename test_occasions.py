@@ -54,6 +54,25 @@ class OccasionsTest(unittest.TestCase):
             self.assertTrue(db.execute("SELECT id FROM deals").fetchone())
         self.assertFalse(self.rows())
 
+    def test_sold_status_with_separate_badge_and_structured_results(self):
+        title = "PC Gaming - Ryzen 7 7800X3D - RTX 5070 Ti - 32 Gb DDR5 - 2 To SSD NVMe"
+        item = {"url": self.ad.link, "subject": title, "price": [250]}
+        other = dict(item, url=self.ad.link.replace("123", "124"))
+        def parse(badge, record):
+            html = f'<article><span>{badge}</span><a href="{self.ad.link}">{title}</a></article>'
+            data = {"props":{"pageProps":{"searchData":{"ads":[record, other]}}}}
+            return veille.read_ads(html + f'<script id="__NEXT_DATA__">{json.dumps(data)}</script>')
+        self.thresholds["PC", "rtx 5070 ti"] = Decimal(500)
+        self.assertEqual(self.process(parse("", item)["123"]), 1)
+        ads = parse("Article vendu", item)
+        self.assertEqual(veille.classify(ads["123"]), (None, "article vendu"))
+        self.assertFalse(ads["124"].sold)
+        self.assertEqual(self.process(ads["123"]), 0)
+        self.assertFalse(self.rows())
+        self.assertTrue(parse("", dict(item, price=[], status="sold"))["123"].sold)
+        self.assertEqual(veille.classify(self.ad._replace(details="**Article vendu**"))[1], "article vendu")
+        self.assertIsNotNone(veille.classify(self.ad._replace(details="Article vendu avec sa boîte."))[0])
+
     def test_pc_gpu_reference_cannot_raise_comparable_limit(self):
         self.process(self.ad)
         with closing(sqlite3.connect(self.state)) as db, db:

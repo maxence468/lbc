@@ -65,6 +65,15 @@ class Ad(NamedTuple):
     published: int | None = None
     photos: tuple = ()
     photo_model: str = ""
+    sold: bool = False
+
+
+ARTICLE_SOLD = re.compile(r"\barticle\s+(?:(?:est|deja)\s+)*vendu\b(?!\s+(?:avec|sans|dans|pour|en|par|a|separement)\b)")
+
+
+def sold_badge(text):
+    value = normalize(text).strip(" .*!:#\t\r\n")
+    return value in {"vendu", "vendue"} or bool(ARTICLE_SOLD.search(value))
 
 
 def number(value, lower, upper):
@@ -200,20 +209,41 @@ class SearchPage(HTMLParser):
         self.chunks = []
         self.next_data = None
         self.in_next_data = False
+        self.sold_ids = set()
+        self.article_ids = None
+        self.article_sold = False
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        if tag == "article":
+            self.article_ids = set()
+            self.article_sold = False
         if tag == "script" and attrs.get("id") == "__NEXT_DATA__":
             self.in_next_data = True
         if tag == "a":
             self.link = ad_link(attrs.get("href") or "")
+            if self.link and self.article_ids is not None:
+                self.article_ids.add(self.link[0])
             self.chunks = []
             self.heading = []
             self.marker = None
         elif self.link and (tag in {"h2", "h3", "h4"} or attrs.get("data-qa-id") == "aditem_title"):
             self.marker = tag
+        if self.link or self.article_ids is not None:
+            for name in ("aria-label", "title"):
+                if attrs.get(name):
+                    self.note_badge(attrs[name])
+
+    def note_badge(self, text):
+        if sold_badge(text):
+            if self.link:
+                self.sold_ids.add(self.link[0])
+            elif self.article_ids is not None:
+                self.article_sold = True
 
     def handle_data(self, data):
+        if self.link or self.article_ids is not None:
+            self.note_badge(data)
         if self.in_next_data:
             self.next_data = (self.next_data or "") + data
         if self.link and data.strip():
@@ -222,6 +252,10 @@ class SearchPage(HTMLParser):
                 self.heading.append(data.strip())
 
     def handle_endtag(self, tag):
+        if tag == "article" and self.article_ids is not None:
+            if self.article_sold and len(self.article_ids) == 1:
+                self.sold_ids.update(self.article_ids)
+            self.article_ids = None
         if tag == "script":
             self.in_next_data = False
         if tag == self.marker:
@@ -245,6 +279,8 @@ class SearchPage(HTMLParser):
 def read_ads(html):
     page = SearchPage()
     page.feed(html)
+    for ad_id in page.sold_ids & page.cards.keys():
+        page.cards[ad_id] = page.cards[ad_id]._replace(sold=True)
     if page.next_data:
         try:
             props = json.loads(page.next_data).get("props", {}).get("pageProps", {})
@@ -259,6 +295,10 @@ def read_ads(html):
                 link = ad_link(str(item.get("url") or ""))
                 prices = item.get("price")
                 title = item.get("subject")
+                if link and (link[0] in page.sold_ids or item.get("is_sold") is True
+                             or str(item.get("status", "")).lower() == "sold"):
+                    structured[link[0]] = Ad(str(title or ""), Decimal(0), link[1], "", sold=True)
+                    continue
                 if link and isinstance(title, str) and isinstance(prices, list) and prices:
                     if type(prices[0]) in {int, float} and Decimal(str(prices[0])).is_finite():
                         ad_id, url = link
@@ -549,6 +589,8 @@ def classify(announcement):
     title, price, link, details = announcement[:4]
     title = normalize(title)
     text = title + " " + normalize(details)
+    if announcement.sold or sold_badge(title) or sold_badge(details):
+        return None, "article vendu"
     if TITLE_HS.search(title):
         return None, "matériel vendu signalé défectueux"
     if offers_trade(text):
@@ -739,7 +781,7 @@ def retry_notifications(state, endpoint):
                 if not row:
                     return
                 key, title, price, link, cap, total, remote, priority = row
-                if TITLE_HS.search(title):
+                if TITLE_HS.search(title) or sold_badge(title):
                     db.execute("DELETE FROM pending WHERE id=?", (key,))
                     continue
                 try:
