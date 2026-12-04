@@ -38,7 +38,8 @@ User=$(id -u)
 WorkingDirectory=%f
 ExecStart=/bin/bash lancer-linux.sh
 EnvironmentFile=-%f/.veille.env
-Restart=on-abnormal
+Restart=on-failure
+RestartPreventExitStatus=2
 RestartSec=60
 
 [Install]

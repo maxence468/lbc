@@ -124,6 +124,10 @@ class ResultsTimeout(PageError):
     pass
 
 
+class BrowserFailure(PageError):
+    pass
+
+
 def normalize(value):
     return "".join(
         char for char in unicodedata.normalize("NFKD", value.casefold())
@@ -1118,18 +1122,38 @@ def monitor(page, config, urls, interval, thresholds, ntfy_url, once, budget=Non
     state = config.with_name(".veille.sqlite3")
     retry_delay = max(interval, 60)
     consecutive_timeouts = 0
+    degraded = False
+
+    def signal_status(title, message):
+        print(message, flush=True)
+        if ntfy_url:
+            try:
+                publish(ntfy_url, title, message)
+            except OSError as error:
+                print(f"Notification indisponible : {error}", file=sys.stderr, flush=True)
 
     def read_results(page, url):
-        nonlocal consecutive_timeouts
+        nonlocal consecutive_timeouts, degraded, retry_delay
         try:
             ads = reader(page, url)
         except ResultsTimeout as error:
             consecutive_timeouts += 1
-            if once or consecutive_timeouts >= 3:
+            if once:
                 raise
             print(f"{error} Lecture reportée au prochain cycle.", file=sys.stderr, flush=True)
+            if consecutive_timeouts >= 3:
+                if not degraded:
+                    signal_status("Veille ralentie", "Trois pages illisibles. La veille reste en service et réessaiera automatiquement.")
+                    degraded = True
+                print(f"Prochaine lecture dans {retry_delay} s.", flush=True)
+                time.sleep(retry_delay)
+                retry_delay = min(2 * retry_delay, max(900, interval))
             return None
+        if degraded:
+            signal_status("Reprise de la veille", "Les résultats Leboncoin sont de nouveau lisibles.")
+            degraded = False
         consecutive_timeouts = 0
+        retry_delay = max(interval, 60)
         return ads
 
     while True:
@@ -1187,7 +1211,6 @@ def monitor(page, config, urls, interval, thresholds, ntfy_url, once, budget=Non
             time.sleep(retry_delay)
             retry_delay = min(retry_delay * 2, max(900, interval))
             continue
-        retry_delay = max(interval, 60)
         if once:
             break
         time.sleep(max(0, started + interval - time.monotonic()))
@@ -1212,7 +1235,7 @@ def run(config, once, diagnostic=False):
             finally:
                 browser.close()
     except BrowserError as error:
-        raise PageError(f"Le navigateur n’a pas pu lire la recherche. {str(error).splitlines()[0]}") from error
+        raise BrowserFailure(f"Erreur Chromium : {str(error).splitlines()[0]}") from error
 
 
 def main():
@@ -1261,10 +1284,12 @@ def main():
                             row = db.execute("SELECT success FROM health WHERE id=1").fetchone()
                             if row:
                                 last = time.strftime("%d/%m/%Y %H:%M %Z", time.localtime(row[0]))
-                publish(endpoint, "Arret de la veille Leboncoin", f"{error}\nDernier passage réussi : {last}")
+                title = "Incident Chromium" if isinstance(error, BrowserFailure) else "Arret de la veille Leboncoin"
+                publish(endpoint, title, f"{error}\nDernier passage réussi : {last}")
         except (ValueError, TypeError, KeyError, AttributeError, OSError, sqlite3.Error) as delivery_error:
             print(f"Alerte d’arrêt indisponible ({type(delivery_error).__name__}).", file=sys.stderr)
         print(f"Veille arrêtée. {error}", file=sys.stderr)
+        return 75 if isinstance(error, BrowserFailure) else 2
     else:
         return 0
     return 1
