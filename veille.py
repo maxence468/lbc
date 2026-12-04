@@ -1332,6 +1332,9 @@ def main():
     except KeyboardInterrupt:
         return 0
     except (OSError, ValueError, KeyError, TypeError, AttributeError, PageError, sqlite3.Error) as error:
+        if args.verifier_config or args.bons_plans or args.statistiques or args.expliquer:
+            print(f"Commande impossible. {error}", file=sys.stderr)
+            return 2
         if args.importer_ventes:
             print(f"Import impossible. {error}", file=sys.stderr)
             return 1

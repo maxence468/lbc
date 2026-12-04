@@ -4,6 +4,8 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
+import threading
 import time
 from contextlib import closing
 from datetime import datetime
@@ -16,6 +18,13 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 ROOT = Path(__file__).resolve().parent
 PAGE_SIZE = 25
+COMMANDS = {
+    "statistiques": "Statistiques sur 7 jours",
+    "expliquer": "Pourquoi ces annonces ont été écartées",
+    "bons-plans": "Historique des bons plans sur 24 h",
+    "verifier-config": "Vérifier la configuration",
+}
+command_slot = threading.Lock()
 
 
 def snapshot(state, kind, page):
@@ -102,6 +111,7 @@ def render(state, query):
         if 1 <= number <= (count + PAGE_SIZE - 1) // PAGE_SIZE:
             nav.append(f'<a href="/?{escape(urlencode(dict(type=kind, page=number)))}">{name}</a>')
     cards = "".join(map(card, rows)) or "<p class='empty'>Aucune occasion retenue et revue depuis 24 h pour cette sélection.</p>"
+    buttons = "".join(f'<button type="button" value="{key}">{label}</button>' for key, label in COMMANDS.items())
     return f"""<!doctype html><html lang="fr"><meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1"><title>Veille GPU</title>
     <style>
@@ -114,16 +124,72 @@ def render(state, query):
     .tab[aria-current=true]{{background:#204b40;color:white}}article,.empty{{background:white;border:1px solid #d5dfd9;border-radius:12px;padding:20px;margin:10px 0}}
     article{{display:grid;grid-template-columns:1fr auto;gap:12px 20px}}article small,time{{color:#4d675d}}h3{{margin:4px 0;font-size:1.13rem;overflow-wrap:anywhere}}
     .price,article>a{{text-align:right}}.price strong{{font-size:1.35rem}}summary{{cursor:pointer}}details p{{overflow-wrap:anywhere}}footer{{margin-top:16px}}
+    #commands{{margin-top:18px}}#commands button{{font:inherit;color:#204b40;border:1px solid #aebfb7;background:white;border-radius:8px;padding:7px 12px;cursor:pointer}}
+    #commands pre{{white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto}}
     @media(max-width:540px){{main{{padding:15px 10px}}article{{grid-template-columns:1fr}}.price,article>a{{text-align:left}}}}
     </style><main><header><h1>Veille GPU</h1><div class="stats"><div><small>État du bot</small>
     <strong>{escape(bot_status(state))}</strong></div><div><small>Dernière lecture réussie</small>
     <strong>{date_label(success) if success else "En attente"}</strong></div><div><small>Occasions en vue détectées sur 24 h</small>
-    <strong>{today}</strong></div></div></header><h2>Occasions détectées</h2><nav aria-label="Type d’annonce">{tabs}</nav>
+    <strong>{today}</strong></div></div></header>
+    <details id="commands"><summary>Commandes du bot</summary><p class="stats">{buttons}</p>
+    <pre aria-live="polite"></pre></details><h2>Occasions détectées</h2><nav aria-label="Type d’annonce">{tabs}</nav>
     {cards}<footer>{' '.join(nav)}</footer></main>
-    <script>setInterval(()=>{{if(!document.hidden && !document.querySelector('details[open]') && !window.getSelection().toString()) location.reload()}},60000)</script></html>"""
+    <script>
+    const panel = document.querySelector('#commands');
+    panel.addEventListener('click', async event => {{
+        if (event.target.tagName !== 'BUTTON') return;
+        const output = panel.querySelector('pre');
+        const buttons = panel.querySelectorAll('button');
+        buttons.forEach(b => b.disabled = true);
+        output.textContent = 'Commande en cours…';
+        try {{
+            const response = await fetch('/commande/' + event.target.value,
+                {{method:'POST', headers:{{'X-Veille-Action':'1'}}}});
+            output.textContent = await response.text();
+        }} catch {{
+            output.textContent = 'Connexion au tableau de bord interrompue.';
+        }} finally {{
+            buttons.forEach(b => b.disabled = false);
+        }}
+    }});
+    setInterval(()=>{{if(!document.hidden && !document.querySelector('details[open]') && !window.getSelection().toString()) location.reload()}},60000)</script></html>"""
 
 
 class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        prefix = "/commande/"
+        command = self.path.removeprefix(prefix)
+        if not self.path.startswith(prefix) or command not in COMMANDS:
+            self.send_error(404)
+            return
+        if self.headers.get("X-Veille-Action") != "1":
+            self.send_error(403)
+            return
+        if not command_slot.acquire(blocking=False):
+            status, message = 409, "Une commande est déjà en cours. Réessaie dans un instant."
+        else:
+            try:
+                result = subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", str(ROOT / "veille.py"), "--" + command],
+                    cwd=ROOT, capture_output=True, encoding="utf-8", timeout=30)
+                status = 200 if result.returncode == 0 else 422
+                message = (result.stdout + result.stderr).strip()
+                if len(message) > 120000:
+                    message = message[:120000] + "\n… Résultat abrégé."
+            except subprocess.TimeoutExpired:
+                status, message = 503, "La commande a dépassé le délai de 30 secondes."
+            except OSError:
+                status, message = 503, "Impossible de lancer la commande."
+            finally:
+                command_slot.release()
+        body = message.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         target = urlsplit(self.path)
         if target.path != "/":
