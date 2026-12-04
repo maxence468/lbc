@@ -45,9 +45,32 @@ RestartSec=60
 [Install]
 WantedBy=multi-user.target
 UNIT
+    dashboard_unit=$(systemd-escape --path --template=veille-dashboard@.service "$PWD")
+    "${admin[@]}" tee "/etc/systemd/system/$dashboard_unit" >/dev/null <<UNIT
+[Unit]
+Description=Tableau de bord des occasions GPU
+After=network.target
+
+[Service]
+User=$(id -u)
+WorkingDirectory=%f
+ExecStart=/usr/bin/python3 -B dashboard.py --host 0.0.0.0
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+UNIT
     "${admin[@]}" systemctl daemon-reload
     "${admin[@]}" systemctl enable "$unit"
     "${admin[@]}" systemctl restart "$unit"
+    "${admin[@]}" systemctl enable "$dashboard_unit"
+    "${admin[@]}" systemctl restart "$dashboard_unit"
+    for address in $(hostname -I); do
+        if [[ "$address" != *:* ]]; then
+            printf 'Tableau de bord : http://%s:8765\n' "$address"
+        fi
+    done
     printf 'Veille activée. Pour lire les alertes : journalctl -u "%s" -f\n' "$unit"
     exit 0
 fi

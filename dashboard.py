@@ -1,0 +1,115 @@
+"""Tableau de bord en lecture seule de la veille Leboncoin."""
+import argparse
+import sqlite3
+import time
+from contextlib import closing
+from datetime import datetime
+from html import escape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+
+ROOT = Path(__file__).resolve().parent
+PAGE_SIZE = 25
+
+
+def snapshot(state, kind, page):
+    rows, count, today, success = [], 0, 0, None
+    if state.exists():
+        with closing(sqlite3.connect(state.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("BEGIN")
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "health" in tables:
+                success = db.execute("SELECT max(success) FROM health").fetchone()[0]
+            if "deals" in tables:
+                today = db.execute("SELECT count(*) FROM deals WHERE found>=?", (int(time.time())-86400,)).fetchone()[0]
+                where = " WHERE label LIKE ?" if kind else ""
+                params = (kind + " · %",) if kind else ()
+                count = db.execute("SELECT count(*) FROM deals" + where, params).fetchone()[0]
+                page = min(page, max(1, (count + PAGE_SIZE - 1) // PAGE_SIZE))
+                rows = db.execute("SELECT label, total, found, link FROM deals" + where +
+                                  " ORDER BY found DESC, rowid DESC LIMIT ? OFFSET ?",
+                                  (*params, PAGE_SIZE, (page-1)*PAGE_SIZE)).fetchall()
+    return rows, count, today, success, page
+
+
+def date_label(stamp):
+    return datetime.fromtimestamp(stamp).strftime("%d/%m à %H:%M")
+
+
+def card(row):
+    label, cents, found, link = row
+    parts = label.split(" · ", 3)
+    kind, model, title, detail = (parts + [""] * 4)[:4]
+    target = urlsplit(link or "")
+    action = ""
+    if target.scheme == "https" and target.hostname in {"www.leboncoin.fr", "leboncoin.fr"}:
+        action = f'<a href="{escape(link, quote=True)}" target="_blank" rel="noopener noreferrer">Voir l’annonce ↗</a>'
+    price = f"{cents/100:,.2f}".replace(",", " ").replace(".", ",").removesuffix(",00")
+    return f"""<article><div><small>{escape(kind)}　·　{escape(model)}</small>
+    <h3>{escape(title or label)}</h3><time>{date_label(found)}</time></div>
+    <div class="price"><strong>{price} €</strong><small>avec frais connus</small></div>
+    <details><summary>Détails de détection</summary><p>{escape(detail)}</p></details>{action}</article>"""
+
+
+def render(state, query):
+    kind = query.get("type", [""])[0]
+    kind = kind if kind in {"GPU", "PC"} else ""
+    raw = query.get("page", ["1"])[0]
+    page = max(1, int(raw)) if raw.isascii() and raw.isdigit() and len(raw) < 10 else 1
+    rows, count, today, success, page = snapshot(state, kind, page)
+    tabs = " ".join(f'<a class="tab" aria-current="{str(k == kind).lower()}" href="/?type={k}">{name}</a>'
+                    for k, name in [("", "Toutes"), ("GPU", "Cartes graphiques"), ("PC", "PC complets")])
+    nav = []
+    for number, name in [(page-1, "← Précédente"), (page+1, "Suivante →")]:
+        if 1 <= number <= (count + PAGE_SIZE - 1) // PAGE_SIZE:
+            nav.append(f'<a href="/?{escape(urlencode(dict(type=kind, page=number)))}">{name}</a>')
+    cards = "".join(map(card, rows)) or "<p class='empty'>Aucune occasion enregistrée pour cette sélection.</p>"
+    return f"""<!doctype html><html lang="fr"><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1"><title>Veille GPU</title>
+    <style>
+    *{{box-sizing:border-box}}body{{margin:0;background:#f3f5f2;color:#182c27;font:16px/1.5 Inter,system-ui,sans-serif}}
+    main{{max-width:980px;margin:auto;padding:40px 20px}}h1{{font-size:clamp(34px,6vw,58px);letter-spacing:-.05em;margin:0}}
+    header{{background:#163b34;color:white;padding:28px;border-radius:16px}}.stats,nav,footer{{display:flex;gap:12px;flex-wrap:wrap}}
+    .stats{{gap:36px;margin-top:18px}}small,time{{display:block;font-size:.83rem}}header small{{color:#c1d9cf}}
+    h2{{margin:30px 0 12px}}nav{{margin-bottom:20px}}a{{color:#18594d;font-weight:650}}
+    .tab{{padding:7px 15px;border:1px solid #aebfb7;border-radius:20px;text-decoration:none}}
+    .tab[aria-current=true]{{background:#204b40;color:white}}article,.empty{{background:white;border:1px solid #d5dfd9;border-radius:12px;padding:20px;margin:10px 0}}
+    article{{display:grid;grid-template-columns:1fr auto;gap:12px 20px}}article small,time{{color:#4d675d}}h3{{margin:4px 0;font-size:1.13rem;overflow-wrap:anywhere}}
+    .price,article>a{{text-align:right}}.price strong{{font-size:1.35rem}}summary{{cursor:pointer}}details p{{overflow-wrap:anywhere}}footer{{margin-top:16px}}
+    @media(max-width:540px){{main{{padding:15px 10px}}article{{grid-template-columns:1fr}}.price,article>a{{text-align:left}}}}
+    </style><main><header><h1>Veille GPU</h1><div class="stats"><div><small>Dernière lecture réussie</small>
+    <strong>{date_label(success) if success else "En attente"}</strong></div><div><small>Détections sur 24 h</small>
+    <strong>{today}</strong></div></div></header><h2>Occasions détectées</h2><nav aria-label="Type d’annonce">{tabs}</nav>
+    {cards}<footer>{' '.join(nav)}</footer></main>
+    <script>setInterval(()=>{{if(!document.hidden && !document.querySelector('details[open]') && !window.getSelection().toString()) location.reload()}},60000)</script></html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        target = urlsplit(self.path)
+        if target.path != "/":
+            self.send_error(404)
+            return
+        try:
+            body = render(self.server.state, parse_qs(target.query)).encode()
+        except sqlite3.Error:
+            self.send_error(503, "Base temporairement indisponible")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    with ThreadingHTTPServer((args.host, args.port), Handler) as server:
+        server.state = ROOT / ".veille.sqlite3"
+        server.serve_forever()
