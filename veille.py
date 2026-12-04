@@ -362,6 +362,7 @@ def inspect_photos(page, state, ads):
 
 class ServerPause(ConnectionError):
     def __init__(self, status, seconds):
+        self.status = status
         self.seconds = seconds
         super().__init__(f"HTTP {status}, attente de {seconds} s avant la prochaine lecture")
 
@@ -422,11 +423,7 @@ def fetch(page, url):
     if response is None:
         raise PageError("Le navigateur n’a reçu aucune réponse.")
     if response.status == 403:
-        params = dict(parse_qsl(urlsplit(url).query))
-        search = params.get("text") or "catégorie ordinateurs"
-        raise PageError(f"Accès refusé (HTTP 403) pour « {search} », page {params.get('page','1')}, "
-                        f"le {time.strftime('%d/%m/%Y à %H:%M:%S %Z')}. "
-                        "Communique ces informations à ton contact Leboncoin.")
+        raise ServerPause(403, max(3600, retry_after(response.headers.get("retry-after")) or 0))
     if response.status in (429, 503):
         delay = retry_after(response.headers.get("retry-after"))
         if delay is not None or response.status == 429:
@@ -1204,6 +1201,15 @@ def monitor(page, config, urls, interval, thresholds, ntfy_url, once, budget=Non
                         if ads is None:
                             continue
                         process_page(page, state, ads, thresholds, ntfy_url, budget, area, {}, root)
+        except ServerPause as error:
+            if once:
+                raise
+            print(error, flush=True)
+            if error.status == 403 and not degraded:
+                signal_status("Veille en pause", f"Leboncoin refuse la lecture (403). Nouvel essai automatique dans {error.seconds // 60} min au plus tôt.")
+                degraded = True
+            time.sleep(error.seconds)
+            continue
         except ConnectionError as error:
             if once:
                 raise
