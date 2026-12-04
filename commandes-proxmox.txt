@@ -11,7 +11,10 @@ bash lancer-linux.sh --service
 
 4. Sur ton PC, ouvre l’adresse « Tableau de bord » affichée par la VM.
 Le PC doit pouvoir joindre la VM sur le réseau local. Le port utilisé est 8765.
-Le tableau de bord est en lecture seule et sans mot de passe. Garde ce port sur ton réseau local.
+Les commandes de consultation sont accessibles sur le réseau local.
+Pour piloter les services, ouvre « Commandes du bot », puis « Administration ».
+Saisis la clé affichée par la commande de l’étape 3. Garde le port 8765 sur ton réseau local de confiance.
+Le journal de chaque tâche indique son résultat. Si tu arrêtes le site, reprends à l’étape 3 dans la VM.
 
 5. Pour suivre aussi le journal de la veille (facultatif).
 sudo journalctl -u veille-lbc@home-maxence-bot-lbc.service -n 10 -f

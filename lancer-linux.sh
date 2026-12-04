@@ -46,6 +46,16 @@ RestartSec=60
 WantedBy=multi-user.target
 UNIT
     dashboard_unit=$(systemd-escape --path --template=veille-dashboard@.service "$PWD")
+    instance=$(printf '%s' "$PWD" | sha256sum | cut -c1-16)
+    helper="/usr/local/lib/veille-lbc-$instance"
+    maintenance=$(systemd-escape --path --template=veille-admin@.service "$PWD")
+    key_file="$HOME/.local/state/veille-lbc/$instance.key"
+    if (( EUID != 0 )); then
+        mkdir -p "$(dirname "$key_file")"
+        if [[ ! -s "$key_file" ]]; then
+            (umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > "$key_file")
+        fi
+    fi
     "${admin[@]}" tee "/etc/systemd/system/$dashboard_unit" >/dev/null <<UNIT
 [Unit]
 Description=Tableau de bord des occasions GPU
@@ -56,12 +66,54 @@ User=$(id -u)
 WorkingDirectory=%f
 ExecStart=/usr/bin/python3 -B dashboard.py --host 0.0.0.0
 Environment=VEILLE_UNIT=veille-lbc@%i.service
+Environment="VEILLE_ADMIN_HELPER=$helper/service_admin.py"
+Environment="VEILLE_ADMIN_KEY=$key_file"
 Restart=on-failure
 RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
 UNIT
+    if (( EUID != 0 )); then
+        sudo install -d -m 0755 "$helper"
+        sudo install -m 0644 service_admin.py "$helper/service_admin.py"
+        sudo install -m 0644 "/etc/systemd/system/$unit" "/etc/systemd/system/$dashboard_unit" "$helper/"
+        python3 -c 'import json,sys; print(json.dumps(dict(root=sys.argv[1],user=sys.argv[2],units=sys.argv[3:])))' \
+            "$PWD" "$(id -un)" "$unit" "$dashboard_unit" "$maintenance" | sudo tee "$helper/instance.json" >/dev/null
+        allowed=()
+        for target in bot site; do
+            for verb in start stop restart enable disable logs status; do allowed+=("$verb-$target"); done
+        done
+        for job in update repair reinstall diagnostic once; do
+            allowed+=("$job" "logs-$job")
+            job_unit=${maintenance/@/-$job@}
+            if [[ "$job" == diagnostic || "$job" == once ]]; then
+                job_dir=%f
+                flag=--diagnostic
+                if [[ "$job" == once ]]; then flag=--une-fois; fi
+                service_lines=$(printf 'User=%s\nEnvironmentFile=-%%f/.veille.env\nExecStart=/bin/bash lancer-linux.sh %s' "$(id -u)" "$flag")
+            else
+                job_dir=/
+                service_lines="ExecStart=/usr/bin/flock -w 1 /run/veille-$instance.lock /usr/bin/python3 -I $helper/service_admin.py work-$job"
+            fi
+            sudo tee "/etc/systemd/system/$job_unit" >/dev/null <<UNIT
+[Unit]
+Description=Veille GPU - $job
+[Service]
+Type=oneshot
+WorkingDirectory=$job_dir
+$service_lines
+UNIT
+        done
+        rules=$(mktemp)
+        for action in "${allowed[@]}"; do
+            printf '%s ALL=(root) NOPASSWD: /usr/bin/python3 -I %s/service_admin.py %s\n' "$(id -un)" "$helper" "$action"
+        done > "$rules"
+        sudo visudo -cf "$rules"
+        sudo install -m 0440 "$rules" "/etc/sudoers.d/veille-$instance"
+        rm -f "$rules"
+        printf 'Clé Administration (à saisir sur le site) : %s\n' "$(cat "$key_file")"
+    fi
     "${admin[@]}" systemctl daemon-reload
     "${admin[@]}" systemctl enable "$unit"
     "${admin[@]}" systemctl restart "$unit"
@@ -76,4 +128,9 @@ UNIT
     exit 0
 fi
 
+if (( $# == 0 )); then
+    exec flock --close .veille-worker.lock xvfb-run -a .venv/bin/python -B veille.py
+elif [[ "$1" == "--une-fois" ]]; then
+    exec flock --nonblock --close .veille-worker.lock xvfb-run -a .venv/bin/python -B veille.py "$@"
+fi
 exec xvfb-run -a .venv/bin/python -B veille.py "$@"

@@ -1278,7 +1278,13 @@ def monitor(page, config, urls, interval, thresholds, ntfy_url, once, budget=Non
             continue
         if once:
             break
-        time.sleep(max(0, started + interval - time.monotonic()))
+        request = state.with_suffix(".scan")
+        while not request.exists():
+            remaining = started + interval - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(2, remaining))
+        request.unlink(missing_ok=True)
 
 
 def run(config, once, diagnostic=False):
