@@ -55,6 +55,7 @@ After=network.target
 User=$(id -u)
 WorkingDirectory=%f
 ExecStart=/usr/bin/python3 -B dashboard.py --host 0.0.0.0
+Environment=VEILLE_UNIT=veille-lbc@%i.service
 Restart=on-failure
 RestartSec=10
 

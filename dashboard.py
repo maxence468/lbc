@@ -1,6 +1,9 @@
 """Tableau de bord en lecture seule de la veille Leboncoin."""
 import argparse
+import json
+import os
 import sqlite3
+import subprocess
 import time
 from contextlib import closing
 from datetime import datetime
@@ -38,6 +41,36 @@ def snapshot(state, kind, page):
 
 def date_label(stamp):
     return datetime.fromtimestamp(stamp).strftime("%d/%m à %H:%M")
+
+
+def bot_status(state):
+    unit = os.environ.get("VEILLE_UNIT")
+    if not unit:
+        return "État du service inconnu"
+    try:
+        result = subprocess.run(["systemctl", "show", unit, "--property=ActiveState,SubState,InvocationID"],
+                                capture_output=True, text=True, timeout=2, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return "État du service inconnu"
+    info = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if info.get("SubState") == "auto-restart":
+        return "Redémarrage automatique"
+    active = info.get("ActiveState")
+    if active != "active":
+        return {"inactive": "Arrêté", "failed": "En échec", "activating": "Démarrage",
+                "deactivating": "Arrêt en cours"}.get(active, "État du service inconnu")
+    try:
+        data = json.loads(state.with_suffix(".status.json").read_text(encoding="utf-8"))
+        if data["invocation"] == info.get("InvocationID"):
+            label = data["label"]
+            if data["retry"]:
+                if data["retry"] > time.time():
+                    return f"{label} · nouvel essai le {date_label(data['retry'])}"
+                return "Reprise en cours"
+            return label
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        pass
+    return "Service actif · en attente de lecture"
 
 
 def euros(cents):
@@ -82,7 +115,8 @@ def render(state, query):
     article{{display:grid;grid-template-columns:1fr auto;gap:12px 20px}}article small,time{{color:#4d675d}}h3{{margin:4px 0;font-size:1.13rem;overflow-wrap:anywhere}}
     .price,article>a{{text-align:right}}.price strong{{font-size:1.35rem}}summary{{cursor:pointer}}details p{{overflow-wrap:anywhere}}footer{{margin-top:16px}}
     @media(max-width:540px){{main{{padding:15px 10px}}article{{grid-template-columns:1fr}}.price,article>a{{text-align:left}}}}
-    </style><main><header><h1>Veille GPU</h1><div class="stats"><div><small>Dernière lecture réussie</small>
+    </style><main><header><h1>Veille GPU</h1><div class="stats"><div><small>État du bot</small>
+    <strong>{escape(bot_status(state))}</strong></div><div><small>Dernière lecture réussie</small>
     <strong>{date_label(success) if success else "En attente"}</strong></div><div><small>Occasions en vue détectées sur 24 h</small>
     <strong>{today}</strong></div></div></header><h2>Occasions détectées</h2><nav aria-label="Type d’annonce">{tabs}</nav>
     {cards}<footer>{' '.join(nav)}</footer></main>

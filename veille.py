@@ -1161,6 +1161,21 @@ def monitor(page, config, urls, interval, thresholds, ntfy_url, once, budget=Non
     consecutive_timeouts = 0
     degraded = False
 
+    def record_status(label, delay=0):
+        invocation = os.environ.get("INVOCATION_ID")
+        if once or not invocation:
+            return
+        path = state.with_suffix(".status.json")
+        temp = path.with_suffix(f".{os.getpid()}.tmp")
+        try:
+            temp.write_text(json.dumps({"invocation": invocation, "label": label,
+                                        "retry": int(time.time()) + delay if delay else 0}), encoding="utf-8")
+            temp.replace(path)
+        except OSError as error:
+            print(f"État du tableau de bord indisponible : {error}", file=sys.stderr)
+
+    record_status("En attente de lecture")
+
     def signal_status(title, message):
         print(message, flush=True)
         if ntfy_url:
@@ -1178,6 +1193,7 @@ def monitor(page, config, urls, interval, thresholds, ntfy_url, once, budget=Non
             if once:
                 raise
             print(f"{error} Lecture reportée au prochain cycle.", file=sys.stderr, flush=True)
+            record_status("Lecture ralentie", retry_delay if consecutive_timeouts >= 3 else 0)
             if consecutive_timeouts >= 3:
                 if not degraded:
                     signal_status("Veille ralentie", "Trois pages illisibles. La veille reste en service et réessaiera automatiquement.")
@@ -1186,6 +1202,7 @@ def monitor(page, config, urls, interval, thresholds, ntfy_url, once, budget=Non
                 time.sleep(retry_delay)
                 retry_delay = min(2 * retry_delay, max(900, interval))
             return None
+        record_status("En fonctionnement")
         if degraded:
             signal_status("Reprise de la veille", "Les résultats Leboncoin sont de nouveau lisibles.")
             degraded = False
@@ -1245,6 +1262,7 @@ def monitor(page, config, urls, interval, thresholds, ntfy_url, once, budget=Non
             if once:
                 raise
             print(error, flush=True)
+            record_status(f"En pause · HTTP {error.status}", error.seconds)
             if error.status == 403 and not degraded:
                 signal_status("Veille en pause", f"Leboncoin refuse la lecture (403). Nouvel essai automatique dans {error.seconds // 60} min au plus tôt.")
                 degraded = True
@@ -1254,6 +1272,7 @@ def monitor(page, config, urls, interval, thresholds, ntfy_url, once, budget=Non
             if once:
                 raise
             print(f"Erreur de connexion ({error}). Nouvel essai dans {retry_delay} s.", file=sys.stderr, flush=True)
+            record_status("Connexion interrompue", retry_delay)
             time.sleep(retry_delay)
             retry_delay = min(retry_delay * 2, max(900, interval))
             continue
