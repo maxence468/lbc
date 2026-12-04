@@ -11,22 +11,19 @@ import dashboard
 
 class DashboardAdminTest(unittest.TestCase):
     def test_command_permissions(self):
-        with tempfile.TemporaryDirectory() as folder:
-            key = Path(folder) / "key"
-            key.write_text("test-only")
-            with dashboard.ThreadingHTTPServer(("127.0.0.1", 0), dashboard.Handler) as server:
-                threading.Thread(target=server.serve_forever, daemon=True).start()
-                try:
-                    with patch.dict(os.environ, VEILLE_ADMIN_KEY=str(key)), patch.object(dashboard, "admin_command", return_value=(200, "OK")) as execute:
-                        for action, secret, status in [("stop-site", "", 403), ("work-update", "test-only", 404),
-                                                       ("once", "test-only", 404), ("restart-bot", "test-only", 200)]:
-                            conn = http.client.HTTPConnection(*server.server_address, timeout=5)
-                            conn.request("POST", "/commande/" + action, headers={"X-Veille-Action": "1", "X-Veille-Key": secret})
-                            self.assertEqual(conn.getresponse().status, status)
-                            conn.close()
-                        execute.assert_called_once_with("restart-bot", b"")
-                finally:
-                    server.shutdown()
+        with dashboard.ThreadingHTTPServer(("127.0.0.1", 0), dashboard.Handler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                with patch.object(dashboard, "admin_command", return_value=(200, "OK")) as execute:
+                    for action, header, status in [("stop-site", "", 403), ("work-update", "1", 404),
+                                                   ("once", "1", 404), ("restart-bot", "1", 200)]:
+                        conn = http.client.HTTPConnection(*server.server_address, timeout=5)
+                        conn.request("POST", "/commande/" + action, headers={"X-Veille-Action": header})
+                        self.assertEqual(conn.getresponse().status, status)
+                        conn.close()
+                    execute.assert_called_once_with("restart-bot", b"")
+            finally:
+                server.shutdown()
 
     def test_scan_dispatch(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(dashboard, "ROOT", Path(folder)), patch.dict(

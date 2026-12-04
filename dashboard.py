@@ -1,6 +1,6 @@
 """Tableau de bord en lecture seule de la veille Leboncoin."""
 import argparse
-import hmac
+from ipaddress import ip_address
 import json
 import os
 import sqlite3
@@ -76,8 +76,7 @@ def admin_panel():
     for target, name in (("bot", "Service de veille"), ("site", "Service du tableau de bord")):
         groups.append(f"<h3>{name}</h3>" + " ".join(button(f"{v}-{target}", label) for v,label in SERVICE_ACTIONS.items()))
     jobs = " ".join(button(job, label) + " " + button("logs-"+job, "Journal · "+label) for job,label in JOBS.items())
-    return ('<details><summary>Administration</summary><label>Clé Administration '
-            '<input id="admin-key" type="password" autocomplete="off"></label>' + "".join(groups)
+    return ('<details><summary>Administration</summary>' + "".join(groups)
             + '<h3>Analyse et maintenance</h3>' + button("scan", "Analyser une fois") + " "
             + button("logs-once", "Journal de l’analyse ponctuelle") + " " + jobs
             + '<h3>Ventes conclues</h3><input id="sales" type="file" accept=".json,application/json">'
@@ -201,7 +200,6 @@ def render(state, query):
         panel.open = true;
         panel.querySelector('details').open = true;
         panel.querySelector('button[value="' + event.target.value + '"]').click();
-        if (!document.querySelector('#admin-key').value) document.querySelector('#admin-key').focus();
     }});
     let liveTimer;
     let generation = 0;
@@ -215,9 +213,6 @@ def render(state, query):
         const headers = {{'X-Veille-Action':'1'}};
         let body;
         if (event.target.hasAttribute('data-admin')) {{
-            const key = document.querySelector('#admin-key').value.trim();
-            if (!key) {{ output.textContent = 'Saisis la clé Administration affichée dans ta VM.'; return; }}
-            headers['X-Veille-Key'] = key;
             if (action === 'import') {{
                 body = document.querySelector('#sales').files[0];
                 if (!body || body.size > 1048576) {{ output.textContent = 'Sélectionne un JSON de 1 Mio maximum.'; return; }}
@@ -264,13 +259,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         payload = b""
         if command in ADMIN:
-            try:
-                secret = Path(os.environ["VEILLE_ADMIN_KEY"]).read_bytes().strip()
-            except (OSError, KeyError):
-                secret = b""
-            supplied = self.headers.get("X-Veille-Key", "").encode()
-            if not secret or not hmac.compare_digest(secret, supplied):
-                self.reply(403, "Clé Administration incorrecte ou administration non installée.")
+            if not ip_address(self.client_address[0]).is_private:
+                self.reply(403, "Administration réservée au réseau local.")
                 return
             length = self.headers.get("Content-Length", "0")
             if not length.isascii() or not length.isdigit() or len(length) > 7 or int(length) > (1048576 if command == "import" else 0):

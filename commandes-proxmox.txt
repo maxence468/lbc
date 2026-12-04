@@ -13,7 +13,7 @@ bash lancer-linux.sh --service
 Le PC doit pouvoir joindre la VM sur le réseau local. Le port utilisé est 8765.
 Les commandes de consultation sont accessibles sur le réseau local.
 Pour piloter les services, ouvre « Commandes du bot », puis « Administration ».
-Saisis la clé affichée par la commande de l’étape 3. Garde le port 8765 sur ton réseau local de confiance.
+Les boutons fonctionnent directement depuis ton réseau local. Garde le port 8765 sur ton réseau de confiance.
 Le journal de chaque tâche indique son résultat. Si tu arrêtes le site, reprends à l’étape 3 dans la VM.
 
 5. Pour suivre aussi le journal de la veille (facultatif).

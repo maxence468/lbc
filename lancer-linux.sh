@@ -49,13 +49,6 @@ UNIT
     instance=$(printf '%s' "$PWD" | sha256sum | cut -c1-16)
     helper="/usr/local/lib/veille-lbc-$instance"
     maintenance=$(systemd-escape --path --template=veille-admin@.service "$PWD")
-    key_file="$HOME/.local/state/veille-lbc/$instance.key"
-    if (( EUID != 0 )); then
-        mkdir -p "$(dirname "$key_file")"
-        if [[ ! -s "$key_file" ]]; then
-            (umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > "$key_file")
-        fi
-    fi
     "${admin[@]}" tee "/etc/systemd/system/$dashboard_unit" >/dev/null <<UNIT
 [Unit]
 Description=Tableau de bord des occasions GPU
@@ -67,7 +60,6 @@ WorkingDirectory=%f
 ExecStart=/usr/bin/python3 -B dashboard.py --host 0.0.0.0
 Environment=VEILLE_UNIT=veille-lbc@%i.service
 Environment="VEILLE_ADMIN_HELPER=$helper/service_admin.py"
-Environment="VEILLE_ADMIN_KEY=$key_file"
 Restart=on-failure
 RestartSec=10
 
@@ -112,7 +104,6 @@ UNIT
         sudo visudo -cf "$rules"
         sudo install -m 0440 "$rules" "/etc/sudoers.d/veille-$instance"
         rm -f "$rules"
-        printf 'Clé Administration (à saisir sur le site) : %s\n' "$(cat "$key_file")"
     fi
     "${admin[@]}" systemctl daemon-reload
     "${admin[@]}" systemctl enable "$unit"
