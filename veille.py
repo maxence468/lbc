@@ -120,6 +120,10 @@ class PageError(Exception):
     pass
 
 
+class ResultsTimeout(PageError):
+    pass
+
+
 def normalize(value):
     return "".join(
         char for char in unicodedata.normalize("NFKD", value.casefold())
@@ -427,15 +431,19 @@ def fetch(page, url):
         raise ConnectionError(f"Leboncoin a répondu HTTP {response.status}.")
     if response.status >= 400:
         raise PageError(f"Leboncoin a répondu HTTP {response.status}.")
-    try:
-        return read_ads(page.content())
-    except PageError:
-        page.wait_for_function(
-            """() => document.querySelector('a[href^="/ad/"], a[href^="https://www.leboncoin.fr/ad/"]')
-                || document.body?.innerText.toLowerCase().includes("aucune annonce ne correspond")""",
-            timeout=10_000,
-        )
-        return read_ads(page.content())
+    # Un lien peut apparaître avant son prix ; les résultats JSON peuvent aussi
+    # arriver sans lien visible. Attendre les données que lit réellement le bot.
+    deadline = time.monotonic() + 25
+    while True:
+        try:
+            return read_ads(page.content())
+        except PageError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                params = dict(parse_qsl(urlsplit(url).query))
+                raise ResultsTimeout(f"Résultats illisibles après 25 s pour « {params.get('text') or 'ordinateurs'} », "
+                                     f"page {params.get('page','1')} (HTTP {response.status}).") from None
+            time.sleep(min(1, remaining))
 
 
 TITLE_HS = re.compile(r"(?<![a-z])h[.\s_-]*s(?![a-z])|\bhors[ -]+service\b", re.I)
@@ -1071,6 +1079,8 @@ def catch_up(page, db, state, root, thresholds, endpoint, budget, area, report, 
     kind = min(candidates, key=lambda k: (max(item[0] for item in candidates[k]), k))
     _,source,number,previous = min(candidates[kind])
     ads = reader(page, source if number == 1 else f"{source}&page={number}")
+    if ads is None:
+        return
     process_page(page, state, ads, thresholds, endpoint, budget, area, report, source)
     signature = hashlib.sha256(",".join(sorted(ads)).encode()).hexdigest()
     next_page = number+1 if kind == "PC" and ads and signature != previous else 1
@@ -1107,6 +1117,21 @@ def productive_roots(db, roots):
 def monitor(page, config, urls, interval, thresholds, ntfy_url, once, budget=None, area=None, reader=fetch):
     state = config.with_name(".veille.sqlite3")
     retry_delay = max(interval, 60)
+    consecutive_timeouts = 0
+
+    def read_results(page, url):
+        nonlocal consecutive_timeouts
+        try:
+            ads = reader(page, url)
+        except ResultsTimeout as error:
+            consecutive_timeouts += 1
+            if once or consecutive_timeouts >= 3:
+                raise
+            print(f"{error} Lecture reportée au prochain cycle.", file=sys.stderr, flush=True)
+            return None
+        consecutive_timeouts = 0
+        return ads
+
     while True:
         try:
             started = time.monotonic()
@@ -1124,7 +1149,9 @@ def monitor(page, config, urls, interval, thresholds, ntfy_url, once, budget=Non
                 while queue:
                     root, number, previous, first_ids, scanned = queue.popleft()
                     url = root if number == 1 else f"{root}&page={number}"
-                    ads = reader(page, url)
+                    ads = read_results(page, url)
+                    if ads is None:
+                        continue
                     process_page(page, state, ads, thresholds, ntfy_url, budget, area, report, root)
                     if number == 1:
                         first_ids = list(ads)
@@ -1139,7 +1166,7 @@ def monitor(page, config, urls, interval, thresholds, ntfy_url, once, budget=Non
                     db.execute("INSERT OR REPLACE INTO health VALUES (1,?)", (int(time.time()),))
                     db.commit()
                 if roots:
-                    catch_up(page, db, state, roots[0], thresholds, ntfy_url, budget, area, report, reader)
+                    catch_up(page, db, state, roots[0], thresholds, ntfy_url, budget, area, report, read_results)
                 with db:
                     db.execute("CREATE TABLE IF NOT EXISTS report(link TEXT PRIMARY KEY,title TEXT,reason TEXT)")
                     db.execute("DELETE FROM report")
@@ -1149,7 +1176,9 @@ def monitor(page, config, urls, interval, thresholds, ntfy_url, once, budget=Non
                     for root in fast:
                         if time.monotonic() >= started + interval:
                             break
-                        ads = reader(page, root)
+                        ads = read_results(page, root)
+                        if ads is None:
+                            continue
                         process_page(page, state, ads, thresholds, ntfy_url, budget, area, {}, root)
         except ConnectionError as error:
             if once:
