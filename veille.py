@@ -66,6 +66,7 @@ class Ad(NamedTuple):
     photos: tuple = ()
     photo_model: str = ""
     sold: bool = False
+    wanted: bool = False
 
 
 ARTICLE_SOLD = re.compile(r"\barticle\s+(?:(?:est|deja)\s+)*vendu\b(?!\s+(?:avec|sans|dans|pour|en|par|a|separement)\b)")
@@ -323,7 +324,7 @@ def read_ads(html):
                             Decimal(item["shipping_cost_cents"]) / 100 if type(item.get("shipping_cost_cents")) is int and item["shipping_cost_cents"] >= 0 else None,
                             str((item.get("owner") or {}).get("user_id") or (item.get("owner") or {}).get("store_id") or ""),
                             publication_time(item.get("first_publication_date")),
-                            photo_urls(item.get("images") or {}))
+                            photo_urls(item.get("images") or {}), wanted=item.get("ad_type") == "demand")
             if structured or not items:
                 return structured
     if page.cards or "aucune annonce ne correspond" in normalize(html):
@@ -585,12 +586,26 @@ def salad_memory(ad, model, kind):
     return expected
 
 
+PCB = r"(?:p\.?\s*c\.?\s*b\.?|circuit imprime)"
+MISSING_PCB = re.compile(
+    r"\b(?:sans\s+(?:(?:le|son|aucun)\s+)?|pas de\s+)" + PCB + r"\b|\b" + PCB
+    + r"\s+(?:(?:est|electronique)\s+)?(?:absent|manquant|retire|non (?:inclus|fourni)|vendu separement)\b")
+BUYER_INTENT = re.compile(
+    r"\b(?:je (?:re)?cherche|(?:je suis )?a la recherche (?:d['’]|de |du )|j['’]achete|cherche a acheter)"
+    r"\s*(?:(?:une?|la|le|des)\s+)?(?:carte graphique|gpu|pc\b|rtx|gtx|rx|radeon|geforce|\d{4}\b|\d{4}(?:xt|ti))"
+    r"|\bsi vous (?:en avez une?|avez (?:cette|une) carte) a vendre\b")
+
+
 def classify(announcement):
     title, price, link, details = announcement[:4]
     title = normalize(title)
     text = title + " " + normalize(details)
     if announcement.sold or sold_badge(title) or sold_badge(details):
         return None, "article vendu"
+    if announcement.wanted or BUYER_INTENT.search(text) or re.match(r"^\W*(?:recherche|cherche|achat|wtb)\b", title):
+        return None, "demande d’achat"
+    if MISSING_PCB.search(text):
+        return None, "carte sans PCB"
     if TITLE_HS.search(title):
         return None, "matériel vendu signalé défectueux"
     if offers_trade(text):

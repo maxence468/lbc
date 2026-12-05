@@ -47,6 +47,23 @@ class OccasionsTest(unittest.TestCase):
                 self.assertEqual(self.process(self.ad._replace(**change)), 0)
                 self.assertFalse(self.rows())
 
+    def test_missing_pcb_and_buyer_requests(self):
+        description = ("Bonjour, je recherche une 9070xt sapphire pulse ou xfx mercury pour upgrade ma configuration "
+                       "actuelle, n'hésitez pas à me contacter si vous en avez une à vendre avec un tarif raisonnable, "
+                       "les cartes graphiques ayant servies au mining ou à réparer ne m'intéresse pas")
+        for model, detail, reason in [
+                ("RTX 4090 founder édition sans pcb", "", "carte sans PCB"),
+                ("RTX 4090", "PCB non fourni", "carte sans PCB"),
+                ("RX 9070 XT", description, "demande d’achat"),
+                ("RX 9070 XT", "Bonjour, je recherche une 9070xt Sapphire Pulse", "demande d’achat")]:
+            with self.subTest(model=model, detail=detail):
+                ad = self.ad._replace(title=model, details=detail)
+                self.assertEqual(veille.classify(ad), (None, reason))
+                self.process(self.ad)
+                self.assertEqual(self.process(ad), 0)
+                self.assertFalse(self.rows())
+        self.assertIsNotNone(veille.classify(self.ad._replace(details="PCB intact, je cherche la facture."))[0])
+
     def test_freshness_and_legacy_history(self):
         self.process(self.ad)
         with closing(sqlite3.connect(self.state)) as db, db:
